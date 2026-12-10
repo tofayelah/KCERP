@@ -1,0 +1,273 @@
+{
+  "entities": {
+    "AdminRole": {
+      "title": "AdminRole",
+      "description": "Trusted super-administrator role marker keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the administrator."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "description": "Verified administrator email address."
+        },
+        "grantedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin access was granted."
+        }
+      },
+      "required": ["uid", "email", "grantedAt"]
+    },
+    "ErpMeta": {
+      "title": "ErpMeta",
+      "description": "Per-owner cloud sync metadata storing sequence counters, revision, and site branding settings.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID owning this ERP cloud workspace state."
+        },
+        "nextId": {
+          "type": "number",
+          "description": "Monotonic numeric ID counter for ERP entities."
+        },
+        "revision": {
+          "type": "number",
+          "description": "Monotonic store mutation revision counter."
+        },
+        "tenantCount": {
+          "type": "number",
+          "description": "Total number of tenant workspaces stored."
+        },
+        "siteSettings": {
+          "type": "object",
+          "description": "Native map of platform branding and landing page settings."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when metadata record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest cloud sync."
+        }
+      },
+      "required": ["ownerUid", "nextId", "revision", "tenantCount", "siteSettings", "createdAt", "updatedAt"]
+    },
+    "Tenant": {
+      "title": "Tenant",
+      "description": "First-class persisted SaaS tenant workspace provisioned from the Platform Control Panel.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the platform administrator who owns this cloud dataset."
+        },
+        "teamId": {
+          "type": "number",
+          "description": "Numeric ERP team/tenant identifier."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Tenant company or workspace name (e.g., Sonari)."
+        },
+        "legalName": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Optional registered legal entity name."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "suspended", "archived"],
+          "maxLength": 20,
+          "description": "Operational lifecycle status of the tenant workspace."
+        },
+        "ownerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Full name of the tenant workspace owner."
+        },
+        "ownerEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "description": "Contact and login email of the tenant owner."
+        },
+        "ownerPhone": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Contact phone number of the tenant owner."
+        },
+        "planId": {
+          "type": "number",
+          "description": "Active subscription plan identifier."
+        },
+        "planName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Display name of the active subscription plan."
+        },
+        "billingCycle": {
+          "type": "string",
+          "enum": ["monthly", "yearly"],
+          "maxLength": 16,
+          "description": "Subscription billing cycle."
+        },
+        "currencyCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 10,
+          "description": "ISO currency code such as BDT."
+        },
+        "currencySymbol": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 10,
+          "description": "Currency symbol such as ৳."
+        },
+        "companyAddress": {
+          "type": "string",
+          "maxLength": 400,
+          "description": "Tenant office or warehouse address."
+        },
+        "city": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Tenant city."
+        },
+        "country": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Tenant country."
+        },
+        "taxId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Optional BIN/VAT/Tax identifier."
+        },
+        "subscription": {
+          "type": "object",
+          "description": "Native map of subscription validity details."
+        },
+        "loyaltyConfig": {
+          "type": "object",
+          "description": "Native map of tenant-specific customer loyalty rules."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when tenant record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when tenant record was last updated."
+        }
+      },
+      "required": [
+        "ownerUid",
+        "teamId",
+        "name",
+        "legalName",
+        "status",
+        "ownerName",
+        "ownerEmail",
+        "ownerPhone",
+        "planId",
+        "planName",
+        "billingCycle",
+        "currencyCode",
+        "currencySymbol",
+        "companyAddress",
+        "city",
+        "country",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ErpCollection": {
+      "title": "ErpCollection",
+      "description": "Per-collection persistent ERP dataset (native array of maps) synchronized with Firestore.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID owning this ERP dataset."
+        },
+        "collectionKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_]+$",
+          "description": "Canonical ERP collection name (e.g., teams, users, suppliers, customers)."
+        },
+        "checksum": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Content fingerprint used to avoid redundant writes."
+        },
+        "itemCount": {
+          "type": "number",
+          "description": "Number of items stored in the items list."
+        },
+        "items": {
+          "type": "array",
+          "description": "Bounded native list of ERP record maps (max 500 items per collection document)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when collection document was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when collection document was last synced."
+        }
+      },
+      "required": ["ownerUid", "collectionKey", "checksum", "itemCount", "items", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRole" },
+      "description": "Trusted super-admin role markers keyed by Firebase Auth UID."
+    },
+    "/erpMeta/{metaId}": {
+      "schema": { "$ref": "#/entities/ErpMeta" },
+      "description": "Per-owner cloud sync metadata and platform site settings."
+    },
+    "/tenants/{tenantId}": {
+      "schema": { "$ref": "#/entities/Tenant" },
+      "description": "Persisted SaaS tenant workspaces created in the Platform Control Panel."
+    },
+    "/erpCollections/{collectionDocId}": {
+      "schema": { "$ref": "#/entities/ErpCollection" },
+      "description": "Per-collection ERP state documents synchronized across container restarts."
+    }
+  }
+}

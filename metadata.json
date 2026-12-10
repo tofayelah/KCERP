@@ -1,0 +1,7 @@
+{
+  "name": "InoManage",
+  "description": "Manage multi-warehouse stock, POS billing, double-entry accounting, and HR payroll in one unified platform.",
+  "requestFramePermissions": [
+    "camera"
+  ]
+}

@@ -1,0 +1,221 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 0: Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==================== GLOBAL PRIMITIVES ====================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'tofayelah@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isDocOwner(ownerUid) {
+      return isVerified() && ownerUid == request.auth.uid;
+    }
+
+    // ==================== VALIDATION BLUEPRINTS ====================
+    function isValidAdminRole(data, adminId) {
+      return data.keys().hasAll(['uid', 'email', 'grantedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'grantedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == adminId &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.grantedAt is timestamp;
+    }
+
+    function isValidErpMeta(data) {
+      return data.keys().hasAll(['ownerUid', 'nextId', 'revision', 'tenantCount', 'siteSettings', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerUid', 'nextId', 'revision', 'tenantCount', 'siteSettings', 'createdAt', 'updatedAt']) &&
+        isValidId(data.ownerUid) &&
+        (data.ownerUid == request.auth.uid || isAdmin()) &&
+        data.nextId is number && data.nextId >= 1 && data.nextId <= 1000000000 &&
+        data.revision is number && data.revision >= 0 && data.revision <= 1000000000 &&
+        data.tenantCount is number && data.tenantCount >= 0 && data.tenantCount <= 10000 &&
+        data.siteSettings is map && data.siteSettings.keys().size() <= 60 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTenant(data) {
+      return data.keys().hasAll([
+          'ownerUid', 'teamId', 'name', 'legalName', 'status',
+          'ownerName', 'ownerEmail', 'ownerPhone',
+          'planId', 'planName', 'billingCycle',
+          'currencyCode', 'currencySymbol',
+          'companyAddress', 'city', 'country',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerUid', 'teamId', 'name', 'legalName', 'status',
+          'ownerName', 'ownerEmail', 'ownerPhone',
+          'planId', 'planName', 'billingCycle',
+          'currencyCode', 'currencySymbol',
+          'companyAddress', 'city', 'country',
+          'taxId', 'subscription', 'loyaltyConfig',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerUid) &&
+        (data.ownerUid == request.auth.uid || isAdmin()) &&
+        data.teamId is number && data.teamId >= 1 && data.teamId <= 1000000000 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        data.legalName is string && data.legalName.size() <= 200 &&
+        data.status is string && data.status.size() <= 20 && data.status in ['active', 'suspended', 'archived'] &&
+        data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 120 &&
+        data.ownerEmail is string && data.ownerEmail.size() <= 254 &&
+        data.ownerPhone is string && data.ownerPhone.size() <= 32 &&
+        data.planId is number && data.planId >= 1 && data.planId <= 1000000 &&
+        data.planName is string && data.planName.size() >= 1 && data.planName.size() <= 100 &&
+        data.billingCycle is string && data.billingCycle.size() <= 16 && data.billingCycle in ['monthly', 'yearly'] &&
+        data.currencyCode is string && data.currencyCode.size() >= 1 && data.currencyCode.size() <= 10 &&
+        data.currencySymbol is string && data.currencySymbol.size() >= 1 && data.currencySymbol.size() <= 10 &&
+        data.companyAddress is string && data.companyAddress.size() <= 400 &&
+        data.city is string && data.city.size() <= 100 &&
+        data.country is string && data.country.size() <= 100 &&
+        (!('taxId' in data) || (data.taxId is string && data.taxId.size() <= 64)) &&
+        (!('subscription' in data) || (data.subscription is map && data.subscription.keys().size() <= 25)) &&
+        (!('loyaltyConfig' in data) || (data.loyaltyConfig is map && data.loyaltyConfig.keys().size() <= 10)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidErpCollection(data) {
+      return data.keys().hasAll(['ownerUid', 'collectionKey', 'checksum', 'itemCount', 'items', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerUid', 'collectionKey', 'checksum', 'itemCount', 'items', 'createdAt', 'updatedAt']) &&
+        isValidId(data.ownerUid) &&
+        (data.ownerUid == request.auth.uid || isAdmin()) &&
+        data.collectionKey is string && data.collectionKey.size() >= 1 && data.collectionKey.size() <= 64 && data.collectionKey.matches('^[a-zA-Z0-9_]+$') &&
+        data.checksum is string && data.checksum.size() >= 1 && data.checksum.size() <= 128 &&
+        data.itemCount is number && data.itemCount >= 0 && data.itemCount <= 500 &&
+        data.items is list && data.items.size() <= 500 && data.items.size() == data.itemCount &&
+        (data.items.size() == 0 || data.items[0] is map) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // ==================== COLLECTION RULES ====================
+
+    // Trusted Super Admin markers (no self-assignment)
+    match /admins/{adminId} {
+      allow get: if isVerified() && isValidId(adminId) && (adminId == request.auth.uid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(adminId) && isValidAdminRole(incoming(), adminId) && incoming().grantedAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(adminId);
+    }
+
+    // Per-owner cloud sync metadata
+    match /erpMeta/{metaId} {
+      allow get: if isVerified() && isValidId(metaId) && (
+        (metaId == request.auth.uid && (resource == null || existing().ownerUid == request.auth.uid)) ||
+        isAdmin()
+      );
+      allow list: if isVerified() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(metaId) && isValidErpMeta(incoming()) &&
+        metaId == request.auth.uid &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(metaId) && isValidErpMeta(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isDocOwner(existing().ownerUid) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['nextId', 'revision', 'tenantCount', 'siteSettings', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerified() && isValidId(metaId) && (isDocOwner(existing().ownerUid) || isAdmin());
+    }
+
+    // Provisioned SaaS Tenant Workspaces
+    match /tenants/{tenantId} {
+      allow get: if isVerified() && isValidId(tenantId) && (
+        (resource != null && existing().ownerUid == request.auth.uid) ||
+        isAdmin()
+      );
+      allow list: if isVerified() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(tenantId) && isValidTenant(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(tenantId) && isValidTenant(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().teamId == existing().teamId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isDocOwner(existing().ownerUid) &&
+            existing().status != 'archived' &&
+            (
+              // Action 1: Update company profile, plan, status, or loyalty settings
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'legalName', 'status', 'ownerName', 'ownerEmail', 'ownerPhone',
+                'planId', 'planName', 'billingCycle', 'currencyCode', 'currencySymbol',
+                'companyAddress', 'city', 'country', 'taxId', 'subscription', 'loyaltyConfig', 'updatedAt'
+              ]) ||
+              // Action 2: Toggle tenant operational status
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            )
+          )
+        );
+      allow delete: if isVerified() && isValidId(tenantId) && (isDocOwner(existing().ownerUid) || isAdmin());
+    }
+
+    // Per-collection ERP persistent datasets
+    match /erpCollections/{collectionDocId} {
+      allow get: if isVerified() && isValidId(collectionDocId) && (
+        (resource != null && existing().ownerUid == request.auth.uid) ||
+        isAdmin()
+      );
+      allow list: if isVerified() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(collectionDocId) && isValidErpCollection(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(collectionDocId) && isValidErpCollection(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().collectionKey == existing().collectionKey &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isDocOwner(existing().ownerUid) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['checksum', 'itemCount', 'items', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerified() && isValidId(collectionDocId) && (isDocOwner(existing().ownerUid) || isAdmin());
+    }
+  }
+}
