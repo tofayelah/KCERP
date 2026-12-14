@@ -215,6 +215,7 @@ async function processAuditScan(code) {
             auditList.value.unshift({
                 product_id: prod.id,
                 name: prod.name,
+                size_style: prod.size_style || '',
                 sku: prod.sku,
                 barcode: prod.barcode || code,
                 category: prod.category?.name || 'General',
@@ -241,6 +242,7 @@ async function processAuditScan(code) {
                 auditList.value.unshift({
                     product_id: local.id,
                     name: local.name,
+                    size_style: local.size_style || '',
                     sku: local.sku,
                     barcode: local.barcode || code,
                     category: 'General',
@@ -307,8 +309,13 @@ function submitTransfer() {
 
 const productOptions = computed(() => {
     return (props.productsList || []).map(p => ({
+        value: p.id,
+        label: p.size_style ? `${p.name} / ${p.size_style}` : p.name,
+        meta: p.sku || p.barcode || '',
+        searchText: `${p.name} ${p.size_style || ''} ${p.sku || ''} ${p.barcode || ''}`,
         id: p.id,
         name: p.name,
+        size_style: p.size_style || '',
         sku: p.sku,
         barcode: p.barcode,
         cost_price: p.cost_price,
@@ -428,7 +435,7 @@ const productOptions = computed(() => {
                             type="text"
                             v-model="search"
                             @keyup.enter="handleFilter"
-                            placeholder="Search name, SKU or barcode..."
+                            placeholder="Search name, Size SL / Style, SKU or barcode..."
                             class="w-full pl-9 pr-9 py-2 rounded-xl text-xs border border-slate-200 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-100 transition"
                         />
                         <svg class="w-4 h-4 text-slate-400 absolute left-3 top-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -486,7 +493,7 @@ const productOptions = computed(() => {
                     <table class="w-full text-left text-xs min-w-[750px]">
                         <thead>
                             <tr class="bg-slate-50/80 border-b border-slate-200 text-slate-500 uppercase text-[10px] font-bold">
-                                <th class="py-3 px-4 whitespace-nowrap">Item & Catalog</th>
+                                <th class="py-3 px-4 whitespace-nowrap">Item / Size SL / Style</th>
                                 <th class="py-3 px-4 whitespace-nowrap">Warehouse Distribution</th>
                                 <th class="py-3 px-4 text-center whitespace-nowrap">On Hand</th>
                                 <th class="py-3 px-4 text-center whitespace-nowrap">Incoming</th>
@@ -500,10 +507,12 @@ const productOptions = computed(() => {
                         <tbody class="divide-y divide-slate-100">
                             <tr v-for="item in stockItems.data" :key="item.id" class="hover:bg-slate-50/70 transition-colors">
                                 <td class="py-3.5 px-4 whitespace-nowrap">
-                                    <div class="font-bold text-slate-900 text-sm leading-snug max-w-[200px] lg:max-w-[260px] truncate" :title="item.name">{{ item.name }}</div>
-                                    <div class="flex items-center gap-2 mt-0.5 text-[11px] text-slate-400 font-mono">
-                                        <span>SKU: <span class="text-slate-600 font-semibold">{{ item.sku }}</span></span>
-                                        <span v-if="item.barcode">&bull; Barcode: {{ item.barcode }}</span>
+                                    <div class="font-bold text-slate-900 text-sm leading-snug max-w-[220px] lg:max-w-[300px] truncate" :title="`${item.name || item.product?.name}${(item.size_style || item.product?.size_style) ? ` / ${item.size_style || item.product?.size_style}` : ''}`">
+                                        {{ item.name || item.product?.name }}<span v-if="item.size_style || item.product?.size_style" class="text-slate-500 font-normal text-xs"> / {{ item.size_style || item.product?.size_style }}</span>
+                                    </div>
+                                    <div class="flex items-center gap-2 mt-0.5 text-[10px] text-slate-400 font-mono">
+                                        <span>SKU: <span class="text-slate-600 font-semibold">{{ item.sku || item.product?.sku }}</span></span>
+                                        <span v-if="item.barcode || item.product?.barcode">&bull; Barcode: {{ item.barcode || item.product?.barcode }}</span>
                                     </div>
                                     <div class="flex items-center gap-1.5 mt-1">
                                         <span v-if="item.category" class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 text-slate-600">
@@ -617,7 +626,7 @@ const productOptions = computed(() => {
                         <thead>
                             <tr class="bg-slate-50/80 border-b border-slate-200 text-slate-500 uppercase text-[10px] font-bold">
                                 <th class="py-3 px-4 whitespace-nowrap">Timestamp</th>
-                                <th class="py-3 px-4 whitespace-nowrap">Product Item</th>
+                                <th class="py-3 px-4 whitespace-nowrap">Item / Size SL / Style</th>
                                 <th class="py-3 px-4 whitespace-nowrap">Warehouse</th>
                                 <th class="py-3 px-4 text-center whitespace-nowrap">Movement Type</th>
                                 <th class="py-3 px-4 text-center whitespace-nowrap">Quantity</th>
@@ -631,7 +640,9 @@ const productOptions = computed(() => {
                                 </td>
 
                                 <td class="py-3 px-4 whitespace-nowrap">
-                                    <div class="font-bold text-slate-900 max-w-[180px] lg:max-w-[240px] truncate" :title="m.product?.name || 'Deleted Product'">{{ m.product?.name || 'Deleted Product' }}</div>
+                                    <div class="font-bold text-slate-900 max-w-[200px] lg:max-w-[280px] truncate" :title="`${m.product?.name || 'Deleted Product'}${m.product?.size_style ? ` / ${m.product.size_style}` : ''}`">
+                                        {{ m.product?.name || 'Deleted Product' }}<span v-if="m.product?.size_style" class="text-slate-500 font-normal"> / {{ m.product.size_style }}</span>
+                                    </div>
                                     <div class="text-[10px] text-slate-400 font-mono">{{ m.product?.sku }}</div>
                                 </td>
 
@@ -705,13 +716,11 @@ const productOptions = computed(() => {
 
                 <form @submit.prevent="submitAdjust" class="space-y-4">
                     <div>
-                        <label class="block text-xs font-bold text-slate-700 mb-1">Select Product *</label>
+                        <label class="block text-xs font-bold text-slate-700 mb-1">Select Item / Size SL / Style *</label>
                         <SearchableSelect
                             v-model="adjustForm.product_id"
                             :options="productOptions"
-                            labelKey="name"
-                            sublabelKey="sku"
-                            :error="adjustForm.errors.product_id"
+                            placeholder="Search item / size / style..."
                         />
                     </div>
 
@@ -796,13 +805,11 @@ const productOptions = computed(() => {
 
                 <form @submit.prevent="submitTransfer" class="space-y-4">
                     <div>
-                        <label class="block text-xs font-bold text-slate-700 mb-1">Select Product *</label>
+                        <label class="block text-xs font-bold text-slate-700 mb-1">Select Item / Size SL / Style *</label>
                         <SearchableSelect
                             v-model="transferForm.product_id"
                             :options="productOptions"
-                            labelKey="name"
-                            sublabelKey="sku"
-                            :error="transferForm.errors.product_id"
+                            placeholder="Search item / size / style..."
                         />
                     </div>
 
@@ -999,7 +1006,7 @@ const productOptions = computed(() => {
                     <table class="w-full text-left text-xs">
                         <thead class="bg-slate-50/90 text-slate-500 uppercase text-[10px] font-bold sticky top-0 border-b border-slate-200">
                             <tr>
-                                <th class="py-2.5 px-3">Product Catalog Item</th>
+                                <th class="py-2.5 px-3">Item / Size SL / Style</th>
                                 <th class="py-2.5 px-3 text-center">System Stock</th>
                                 <th class="py-2.5 px-3 text-center">Audited Count</th>
                                 <th class="py-2.5 px-3 text-center">Variance</th>
@@ -1009,8 +1016,10 @@ const productOptions = computed(() => {
                         <tbody class="divide-y divide-slate-100">
                             <tr v-for="(item, idx) in auditList" :key="item.product_id" class="hover:bg-slate-50/60 transition">
                                 <td class="py-2.5 px-3">
-                                    <div class="font-bold text-slate-900">{{ item.name }}</div>
-                                    <div class="text-[11px] text-slate-400 font-mono flex items-center gap-2">
+                                    <div class="font-bold text-slate-900">
+                                        {{ item.name }}<span v-if="item.size_style" class="text-slate-500 font-normal"> / {{ item.size_style }}</span>
+                                    </div>
+                                    <div class="text-[10px] text-slate-400 font-mono flex items-center gap-2">
                                         <span>SKU: {{ item.sku }}</span>
                                         <span v-if="item.barcode" class="text-indigo-600 font-semibold">• Barcode: {{ item.barcode }}</span>
                                     </div>

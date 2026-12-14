@@ -143,6 +143,10 @@ const productSelectOptions = computed(() => {
         const stockQty = p.total_stock ?? 0;
         return {
             ...p,
+            value: p.id,
+            label: p.size_style ? `${p.name} / ${p.size_style}` : p.name,
+            meta: `${p.sku || 'No SKU'} • Stock: ${stockQty}`,
+            searchText: `${p.name} ${p.size_style || ''} ${p.sku || ''} ${p.barcode || ''}`,
             sku_stock: `${p.sku || 'No SKU'} • Stock: ${stockQty}`,
         };
     });
@@ -329,7 +333,7 @@ function submit(statusValue = 'draft') {
                                 <div class="flex items-start gap-3 justify-between">
                                     <div class="flex-1 min-w-0">
                                         <div class="flex items-center justify-between mb-1">
-                                            <label class="block text-[11px] font-semibold text-slate-500 uppercase">Product / SKU *</label>
+                                            <label class="block text-[11px] font-semibold text-slate-500 uppercase">Item / Size SL / Style *</label>
                                             <div v-if="item.product_id" class="flex items-center gap-1.5 text-[11px]">
                                                 <span class="text-slate-400">Stock:</span>
                                                 <span
@@ -345,9 +349,7 @@ function submit(statusValue = 'draft') {
                                         <SearchableSelect
                                             v-model="item.product_id"
                                             :options="productSelectOptions"
-                                            labelKey="name"
-                                            sublabelKey="sku_stock"
-                                            size="compact"
+                                            placeholder="Search item / size / style..."
                                             @change="() => onProductSelected(idx)"
                                         />
                                     </div>

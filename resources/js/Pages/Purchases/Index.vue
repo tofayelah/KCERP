@@ -20,7 +20,16 @@ const props = defineProps({
     financialAccounts: Array,
     metrics: Object,
     filters: Object,
+    printToken: {
+        type: String,
+        default: '',
+    },
 });
+
+function getPoPdfUrl(orderId) {
+    const base = route('purchases.pdf', orderId);
+    return props.printToken ? `${base}?pt=${encodeURIComponent(props.printToken)}` : base;
+}
 
 const defaultAccount = (props.financialAccounts || []).find(a => a.is_default) || props.financialAccounts?.[0];
 
@@ -165,6 +174,59 @@ function resetFilters() {
 const poActionModal = ref(null);
 const isPoActionProcessing = ref(false);
 
+function isPurchaseEntryVoucher(order) {
+    if (!order) return false;
+    const docType = String(order.document_type || '').toLowerCase();
+    const num = String(order.voucher_no || order.po_number || order.order_number || '').toUpperCase();
+    return docType === 'purchase_invoice' || num.startsWith('PV-');
+}
+
+function canApproveVoucher(order) {
+    if (!order) return false;
+    const s = String(order.status || '').toLowerCase();
+    if (s === 'pending_approval') return true;
+    if (s === 'draft' && isPurchaseEntryVoucher(order)) return true;
+    return false;
+}
+
+function isOrderPayable(order) {
+    if (!order) return false;
+    if (Number(order.due_amount || 0) <= 0) return false;
+    const s = String(order.status || '').toLowerCase();
+    if (['cancelled', 'rejected', 'pending_approval'].includes(s)) return false;
+    if (s === 'draft' && isPurchaseEntryVoucher(order)) return false;
+    return true;
+}
+
+function filterPendingApprovals() {
+    status.value = 'pending_approval';
+    applyFilters();
+}
+
+function approveVoucher(order) {
+    poActionModal.value = {
+        order,
+        title: 'Approve Purchase Entry & Update Stock',
+        variant: 'info',
+        icon: 'info',
+        message: `Approving ${order.po_number || order.order_number} will save all ${order.items?.length || 0} item(s) into "${order.warehouse?.name || 'Warehouse'}", update Product Database & Stock, and post Supplier Payable Due.`,
+        confirmText: 'Approve & Update Stock',
+        routeName: 'purchases.approve',
+    };
+}
+
+function rejectVoucher(order) {
+    poActionModal.value = {
+        order,
+        title: 'Reject Purchase Entry Voucher',
+        variant: 'danger',
+        icon: 'danger',
+        message: `Reject ${order.po_number || order.order_number}? No warehouse stock, product database, or supplier ledger entries will be updated.`,
+        confirmText: 'Reject Voucher',
+        routeName: 'purchases.reject',
+    };
+}
+
 function markOrdered(order) {
     poActionModal.value = {
         order,
@@ -255,6 +317,7 @@ function openReceiveModal(order) {
             item_id: item.id,
             barcode: item.product?.barcode || '',
             product_name: item.product?.name || `Product #${item.product_id}`,
+            size_style: item.product?.size_style || '',
             sku: item.product?.sku || '',
             unit: item.product?.unit || 'pcs',
             is_serialized: item.product?.is_serialized || false,
@@ -294,7 +357,7 @@ function submitReceive() {
 
 <template>
     <AppLayout>
-        <Head title="Purchases & Inbound" />
+        <Head title="Purchase Order" />
 
         <template #header>
             <div class="flex items-center justify-between gap-2 w-full">
@@ -305,18 +368,39 @@ function submitReceive() {
         </template>
 
         <div class="space-y-4 sm:space-y-6">
-            <!-- Metrics Cards (3-col compact on mobile & desktop) -->
-            <div class="grid grid-cols-3 gap-2 sm:gap-4">
+            <!-- Metrics Cards -->
+            <div class="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-4">
                 <div class="bg-white p-3 sm:p-5 rounded-2xl border border-slate-200/80 shadow-xs flex flex-col justify-between">
-                    <span class="text-[10px] sm:text-xs font-bold uppercase tracking-wider text-slate-400">Total Orders</span>
+                    <span class="text-[10px] sm:text-xs font-bold uppercase tracking-wider text-slate-400">Total Vouchers &amp; POs</span>
                     <div class="text-base sm:text-2xl font-black text-slate-900 mt-1 sm:mt-2">
                         {{ metrics?.total_inbound || 0 }}
                     </div>
                 </div>
 
+                <button
+                    type="button"
+                    @click="filterPendingApprovals"
+                    class="text-left bg-white p-3 sm:p-5 rounded-2xl border shadow-xs flex flex-col justify-between transition cursor-pointer"
+                    :class="
+                        (metrics?.pending_approvals || 0) > 0
+                            ? 'border-amber-300 bg-amber-50/40 hover:bg-amber-50'
+                            : 'border-slate-200/80 hover:border-slate-300'
+                    "
+                >
+                    <span class="text-[10px] sm:text-xs font-bold uppercase tracking-wider text-amber-700">Pending Approval</span>
+                    <div class="flex items-baseline justify-between gap-2 mt-1 sm:mt-2">
+                        <span class="text-base sm:text-2xl font-black text-amber-600">
+                            {{ metrics?.pending_approvals || 0 }}
+                        </span>
+                        <span v-if="(metrics?.pending_approvals || 0) > 0" class="text-[10px] font-bold text-amber-700 underline">
+                            Review →
+                        </span>
+                    </div>
+                </button>
+
                 <div class="bg-white p-3 sm:p-5 rounded-2xl border border-slate-200/80 shadow-xs flex flex-col justify-between">
-                    <span class="text-[10px] sm:text-xs font-bold uppercase tracking-wider text-slate-400">Pending</span>
-                    <div class="text-base sm:text-2xl font-black text-amber-600 mt-1 sm:mt-2">
+                    <span class="text-[10px] sm:text-xs font-bold uppercase tracking-wider text-slate-400">Open / Pending</span>
+                    <div class="text-base sm:text-2xl font-black text-indigo-600 mt-1 sm:mt-2">
                         {{ metrics?.pending_orders || 0 }}
                     </div>
                 </div>
@@ -329,6 +413,26 @@ function submitReceive() {
                 </div>
             </div>
 
+            <!-- Pending Approval Action Banner -->
+            <div
+                v-if="(metrics?.pending_approvals || 0) > 0 && status !== 'pending_approval'"
+                class="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900"
+            >
+                <div class="flex items-center gap-2.5">
+                    <span class="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0"></span>
+                    <span>
+                        <strong>{{ metrics.pending_approvals }}</strong> Purchase Entry {{ metrics.pending_approvals === 1 ? 'Voucher is' : 'Vouchers are' }} waiting for Approval. Warehouse stock &amp; database will not update until approved.
+                    </span>
+                </div>
+                <button
+                    type="button"
+                    @click="filterPendingApprovals"
+                    class="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs transition cursor-pointer"
+                >
+                    Show Pending Approvals
+                </button>
+            </div>
+
             <!-- Filter & Action Header -->
             <div class="bg-white rounded-2xl border border-slate-200/80 p-3 sm:p-4 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-4">
                 <div class="flex flex-wrap items-center gap-2 flex-1">
@@ -337,7 +441,7 @@ function submitReceive() {
                             type="text" 
                             v-model="search" 
                             @keyup.enter="applyFilters"
-                            placeholder="Search PO #, vendor..."
+                            placeholder="Search PV # / PO #, vendor..."
                             class="w-full pl-9 pr-4 py-2 rounded-xl text-xs border border-slate-200 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-100"
                         />
                         <svg class="w-4 h-4 text-slate-400 absolute left-3 top-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -348,13 +452,15 @@ function submitReceive() {
                     <select 
                         v-model="status" 
                         @change="applyFilters"
-                        class="pl-2.5 pr-8 py-2 rounded-xl border border-slate-200 text-xs text-slate-700 focus:border-indigo-500 min-w-[110px]"
+                        class="pl-2.5 pr-8 py-2 rounded-xl border border-slate-200 text-xs text-slate-700 focus:border-indigo-500 min-w-[130px]"
                     >
                         <option value="">All Statuses</option>
+                        <option value="pending_approval">Pending Approval</option>
                         <option value="draft">Draft</option>
                         <option value="ordered">Ordered</option>
                         <option value="partially_received">Partially Received</option>
-                        <option value="received">Received & Stocked</option>
+                        <option value="received">Approved &amp; Stocked</option>
+                        <option value="rejected">Rejected</option>
                         <option value="cancelled">Cancelled</option>
                     </select>
 
@@ -376,7 +482,21 @@ function submitReceive() {
                     </button>
                 </div>
 
-                <div class="flex items-center gap-2 shrink-0">
+                <div class="flex flex-wrap items-center gap-2 shrink-0">
+                    <Link
+                        :href="route('purchases.invoices.create')"
+                        class="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold shadow-xs transition-all active:scale-95"
+                    >
+                        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M16 16h6" />
+                            <path d="M19 13v6" />
+                            <path d="M21 10V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l2-1.14" />
+                            <path d="m7.5 4.27 9 5.15" />
+                            <path d="M3.29 7 12 12l8.71-5" />
+                            <path d="M12 22V12" />
+                        </svg>
+                        <span>New Purchase Entry</span>
+                    </Link>
                     <Link 
                         :href="route('purchases.create')" 
                         class="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs transition-all active:scale-95"
@@ -454,111 +574,174 @@ function submitReceive() {
                                 </td>
 
                                 <td class="py-3.5 px-4 text-right whitespace-nowrap">
-                                    <ActionDropdown>
-                                        <div class="p-1 space-y-0.5">
-                                            <!-- View Details -->
-                                            <button
-                                                @click="openDetailsModal(order)"
-                                                type="button"
-                                                class="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-indigo-600 rounded-lg transition text-left"
-                                            >
-                                                <svg class="w-4 h-4 text-slate-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
-                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
-                                                </svg>
-                                                <span>View Details</span>
-                                            </button>
+                                    <div class="inline-flex items-center justify-end gap-1.5">
+                                        <!-- Inline Quick Approve / Reject for Pending Approval Purchase Vouchers -->
+                                        <button
+                                            v-if="canApproveVoucher(order)"
+                                            type="button"
+                                            @click="approveVoucher(order)"
+                                            class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-white bg-emerald-600 hover:bg-emerald-700 shadow-xs transition cursor-pointer"
+                                            title="Approve & Save Stock to Warehouse Database"
+                                        >
+                                            <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5">
+                                                <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+                                            </svg>
+                                            <span>Approve</span>
+                                        </button>
+                                        <button
+                                            v-if="canApproveVoucher(order)"
+                                            type="button"
+                                            @click="rejectVoucher(order)"
+                                            class="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 transition cursor-pointer"
+                                            title="Reject Voucher (No stock will be added)"
+                                        >
+                                            <span>Reject</span>
+                                        </button>
 
-                                            <!-- Edit Order -->
-                                            <Link
-                                                v-if="['draft', 'ordered'].includes(order.status)"
-                                                :href="route('purchases.edit', order.id)"
-                                                class="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-indigo-600 rounded-lg transition text-left"
-                                            >
-                                                <svg class="w-4 h-4 text-slate-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
-                                                </svg>
-                                                <span>Edit Order</span>
-                                            </Link>
+                                        <ActionDropdown>
+                                            <div class="p-1 space-y-0.5">
+                                                <!-- View Details -->
+                                                <button
+                                                    @click="openDetailsModal(order)"
+                                                    type="button"
+                                                    class="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-indigo-600 rounded-lg transition text-left"
+                                                >
+                                                    <svg class="w-4 h-4 text-slate-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+                                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
+                                                    </svg>
+                                                    <span>View Details</span>
+                                                </button>
 
-                                            <!-- Receive Items Button -->
-                                            <button 
-                                                v-if="['ordered', 'partially_received'].includes(order.status)"
-                                                @click="openReceiveModal(order)"
-                                                type="button"
-                                                class="w-full flex items-center gap-2 px-3 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 rounded-lg transition text-left"
-                                            >
-                                                <svg class="w-4 h-4 text-emerald-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
-                                                </svg>
-                                                <span>Receive Items</span>
-                                            </button>
+                                                <!-- Approve & Update Stock -->
+                                                <button
+                                                    v-if="canApproveVoucher(order)"
+                                                    @click="approveVoucher(order)"
+                                                    type="button"
+                                                    class="w-full flex items-center gap-2 px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-50 rounded-lg transition text-left"
+                                                >
+                                                    <svg class="w-4 h-4 text-emerald-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                                                        <path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                                                    </svg>
+                                                    <span>Approve &amp; Update Stock</span>
+                                                </button>
 
-                                            <!-- Close Order (Complete) Button -->
-                                            <button 
-                                                v-if="order.status === 'partially_received'"
-                                                @click="openCloseModal(order)"
-                                                type="button"
-                                                class="w-full flex items-center gap-2 px-3 py-2 text-xs font-semibold text-amber-700 hover:bg-amber-50 rounded-lg transition text-left"
-                                            >
-                                                <svg class="w-4 h-4 text-amber-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                                                </svg>
-                                                <span>Close Order</span>
-                                            </button>
+                                                <!-- Reject Voucher -->
+                                                <button
+                                                    v-if="canApproveVoucher(order)"
+                                                    @click="rejectVoucher(order)"
+                                                    type="button"
+                                                    class="w-full flex items-center gap-2 px-3 py-2 text-xs font-semibold text-rose-600 hover:bg-rose-50 rounded-lg transition text-left"
+                                                >
+                                                    <svg class="w-4 h-4 text-rose-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                                                        <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+                                                    </svg>
+                                                    <span>Reject Voucher</span>
+                                                </button>
 
-                                            <!-- Mark Ordered Button -->
-                                            <button 
-                                                v-if="order.status === 'draft'"
-                                                @click="markOrdered(order)"
-                                                type="button"
-                                                class="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-indigo-700 hover:bg-indigo-50 rounded-lg transition text-left"
-                                            >
-                                                <svg class="w-4 h-4 text-indigo-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" />
-                                                </svg>
-                                                <span>Send / Order</span>
-                                            </button>
+                                                <!-- Edit Order -->
+                                                <Link
+                                                    v-if="['draft', 'ordered'].includes(order.status) && !isPurchaseEntryVoucher(order)"
+                                                    :href="route('purchases.edit', order.id)"
+                                                    class="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-indigo-600 rounded-lg transition text-left"
+                                                >
+                                                    <svg class="w-4 h-4 text-slate-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
+                                                    </svg>
+                                                    <span>Edit Order</span>
+                                                </Link>
 
-                                            <!-- Pay Vendor Bill -->
-                                            <button 
-                                                v-if="order.due_amount > 0 && order.status !== 'cancelled'"
-                                                @click="openPaymentModal(order)"
-                                                type="button"
-                                                class="w-full flex items-center gap-2 px-3 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 rounded-lg transition text-left"
-                                            >
-                                                <svg class="w-4 h-4 text-emerald-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 9V7a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2m2 4h10a2 2 0 002-2v-6a2 2 0 00-2-2H9a2 2 0 00-2 2v6a2 2 0 002 2zm7-5a2 2 0 11-4 0 2 2 0 014 0z" />
-                                                </svg>
-                                                <span>Record Vendor Pay</span>
-                                            </button>
+                                                <!-- Receive Items Button -->
+                                                <button 
+                                                    v-if="['ordered', 'partially_received'].includes(order.status)"
+                                                    @click="openReceiveModal(order)"
+                                                    type="button"
+                                                    class="w-full flex items-center gap-2 px-3 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 rounded-lg transition text-left"
+                                                >
+                                                    <svg class="w-4 h-4 text-emerald-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
+                                                    </svg>
+                                                    <span>Receive Items</span>
+                                                </button>
 
-                                            <!-- Print Procurement Sheet -->
-                                            <a 
-                                                :href="route('purchases.pdf', order.id)" 
-                                                target="_blank"
-                                                class="flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-indigo-600 rounded-lg transition"
-                                            >
-                                                <svg class="w-4 h-4 text-slate-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" />
-                                                </svg>
-                                                <span>Print PO</span>
-                                            </a>
+                                                <!-- Close Order (Complete) Button -->
+                                                <button 
+                                                    v-if="order.status === 'partially_received'"
+                                                    @click="openCloseModal(order)"
+                                                    type="button"
+                                                    class="w-full flex items-center gap-2 px-3 py-2 text-xs font-semibold text-amber-700 hover:bg-amber-50 rounded-lg transition text-left"
+                                                >
+                                                    <svg class="w-4 h-4 text-amber-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                                                    </svg>
+                                                    <span>Close Order</span>
+                                                </button>
 
-                                            <!-- Cancel PO -->
-                                            <button 
-                                                v-if="['draft', 'ordered'].includes(order.status)"
-                                                @click="cancelOrder(order)"
-                                                type="button"
-                                                class="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-rose-600 hover:bg-rose-50 rounded-lg transition text-left"
-                                            >
-                                                <svg class="w-4 h-4 text-rose-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
-                                                </svg>
-                                                <span>Cancel Order</span>
-                                            </button>
-                                        </div>
-                                    </ActionDropdown>
+                                                <!-- Mark Ordered Button -->
+                                                <button 
+                                                    v-if="order.status === 'draft' && !isPurchaseEntryVoucher(order)"
+                                                    @click="markOrdered(order)"
+                                                    type="button"
+                                                    class="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-indigo-700 hover:bg-indigo-50 rounded-lg transition text-left"
+                                                >
+                                                    <svg class="w-4 h-4 text-indigo-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" />
+                                                    </svg>
+                                                    <span>Send / Order</span>
+                                                </button>
+
+                                                <!-- Pay Vendor Bill -->
+                                                <button 
+                                                    v-if="isOrderPayable(order)"
+                                                    @click="openPaymentModal(order)"
+                                                    type="button"
+                                                    class="w-full flex items-center gap-2 px-3 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 rounded-lg transition text-left"
+                                                >
+                                                    <svg class="w-4 h-4 text-emerald-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 9V7a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2m2 4h10a2 2 0 002-2v-6a2 2 0 00-2-2H9a2 2 0 00-2 2v6a2 2 0 002 2zm7-5a2 2 0 11-4 0 2 2 0 014 0z" />
+                                                    </svg>
+                                                    <span>Record Vendor Pay</span>
+                                                </button>
+
+                                                <!-- Print Barcode Stickers -->
+                                                <Link
+                                                    v-if="!['pending_approval', 'rejected', 'cancelled'].includes(order.status)"
+                                                    :href="route('barcodes.index', { purchase_id: order.id })"
+                                                    class="flex items-center gap-2 px-3 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 rounded-lg transition"
+                                                >
+                                                    <svg class="w-4 h-4 text-emerald-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                                                        <path stroke-linecap="round" stroke-linejoin="round" d="M4 7v10M8 7v10M12 7v10M16 7v10M20 7v10" />
+                                                    </svg>
+                                                    <span>Print Stickers</span>
+                                                </Link>
+
+                                                <!-- Print Procurement Sheet -->
+                                                <a 
+                                                    :href="getPoPdfUrl(order.id)" 
+                                                    target="_blank"
+                                                    class="flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-indigo-600 rounded-lg transition"
+                                                >
+                                                    <svg class="w-4 h-4 text-slate-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" />
+                                                    </svg>
+                                                    <span>Print Voucher</span>
+                                                </a>
+
+                                                <!-- Cancel PO -->
+                                                <button 
+                                                    v-if="['draft', 'ordered'].includes(order.status) && !isPurchaseEntryVoucher(order)"
+                                                    @click="cancelOrder(order)"
+                                                    type="button"
+                                                    class="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-rose-600 hover:bg-rose-50 rounded-lg transition text-left"
+                                                >
+                                                    <svg class="w-4 h-4 text-rose-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                                                    </svg>
+                                                    <span>Cancel Order</span>
+                                                </button>
+                                            </div>
+                                        </ActionDropdown>
+                                    </div>
                                 </td>
                             </tr>
                         </tbody>
@@ -641,7 +824,7 @@ function submitReceive() {
                         <table class="w-full text-left text-xs">
                             <thead>
                                 <tr class="border-b border-slate-200 text-slate-400 uppercase text-[10px] font-bold">
-                                    <th class="py-2.5">Product & SKU</th>
+                                    <th class="py-2.5">Item / Size SL / Style</th>
                                     <th class="py-2.5 text-center">Remaining</th>
                                     <th class="py-2.5 text-center">Receive Units *</th>
                                     <th class="py-2.5">Batch / Lot #</th>
@@ -650,8 +833,9 @@ function submitReceive() {
                             <tbody class="divide-y divide-slate-100">
                                 <tr v-for="(it, idx) in receiveForm.items" :key="idx" class="hover:bg-slate-50">
                                     <td class="py-3">
-                                        <div class="font-bold text-slate-800">{{ it.product_name }}</div>
-                                        <div class="text-[10px] text-slate-400 font-mono">{{ it.sku }}</div>
+                                        <div class="font-bold text-slate-800">
+                                            {{ it.product_name }}<span v-if="it.size_style" class="text-slate-500 font-normal"> / {{ it.size_style }}</span>
+                                        </div>
                                         <div v-if="it.is_serialized" class="mt-1">
                                             <input 
                                                 type="text" 
@@ -919,7 +1103,7 @@ class="w-24 px-2 py-1 rounded-lg border border-slate-200 text-xs font-mono"
                         <table class="w-full text-left text-xs">
                             <thead class="bg-slate-50/90 border-b border-slate-200 text-slate-500 uppercase text-[10px] font-bold">
                                 <tr>
-                                    <th class="py-2.5 px-3">Product Name</th>
+                                    <th class="py-2.5 px-3">Item / Size SL / Style</th>
                                     <th class="py-2.5 px-3">SKU</th>
                                     <th class="py-2.5 px-3 text-center">Batch / Expiry</th>
                                     <th class="py-2.5 px-3 text-center">Ordered</th>
@@ -930,8 +1114,10 @@ class="w-24 px-2 py-1 rounded-lg border border-slate-200 text-xs font-mono"
                             </thead>
                             <tbody class="divide-y divide-slate-100 font-mono">
                                 <tr v-for="it in selectedOrderForDetails.items" :key="it.id" class="hover:bg-slate-50/60 font-sans">
-                                    <td class="py-2.5 px-3 font-semibold text-slate-800">
-                                        {{ it.product?.name || `Product #${it.product_id}` }}
+                                    <td class="py-2.5 px-3">
+                                        <div class="font-semibold text-slate-800">
+                                            {{ it.product?.name || `Product #${it.product_id}` }}<span v-if="it.product?.size_style" class="text-slate-500 font-normal"> / {{ it.product.size_style }}</span>
+                                        </div>
                                     </td>
                                     <td class="py-2.5 px-3 font-mono text-slate-500 text-[11px]">
                                         {{ it.product?.sku || '—' }}
@@ -971,7 +1157,7 @@ class="w-24 px-2 py-1 rounded-lg border border-slate-200 text-xs font-mono"
                 <div class="flex flex-col sm:flex-row items-center justify-between gap-3 pt-4 border-t border-slate-100">
                     <div class="flex items-center gap-2 w-full sm:w-auto">
                         <a
-                            :href="route('purchases.pdf', selectedOrderForDetails.id)"
+                            :href="getPoPdfUrl(selectedOrderForDetails.id)"
                             target="_blank"
                             class="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-xl hover:bg-slate-50 transition shadow-xs"
                         >
@@ -1004,6 +1190,24 @@ class="w-24 px-2 py-1 rounded-lg border border-slate-200 text-xs font-mono"
                         </button>
 
                         <button
+                            v-if="canApproveVoucher(selectedOrderForDetails)"
+                            type="button"
+                            @click="isDetailsModalOpen = false; approveVoucher(selectedOrderForDetails)"
+                            class="px-3.5 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl shadow-xs transition cursor-pointer"
+                        >
+                            Approve &amp; Update Stock
+                        </button>
+
+                        <button
+                            v-if="canApproveVoucher(selectedOrderForDetails)"
+                            type="button"
+                            @click="isDetailsModalOpen = false; rejectVoucher(selectedOrderForDetails)"
+                            class="px-3.5 py-2 text-xs font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-xl transition cursor-pointer"
+                        >
+                            Reject Voucher
+                        </button>
+
+                        <button
                             v-if="selectedOrderForDetails.status === 'partially_received'"
                             type="button"
                             @click="isDetailsModalOpen = false; openCloseModal(selectedOrderForDetails)"
@@ -1013,7 +1217,7 @@ class="w-24 px-2 py-1 rounded-lg border border-slate-200 text-xs font-mono"
                         </button>
 
                         <button
-                            v-if="selectedOrderForDetails.due_amount > 0 && selectedOrderForDetails.status !== 'cancelled'"
+                            v-if="isOrderPayable(selectedOrderForDetails)"
                             type="button"
                             @click="isDetailsModalOpen = false; openPaymentModal(selectedOrderForDetails)"
                             class="px-3.5 py-2 text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-xl transition"

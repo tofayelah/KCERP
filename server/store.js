@@ -275,6 +275,66 @@ export function createStore() {
         { id: 5, team_id: 1, name: 'Western Digital', slug: 'western-digital', description: 'Enterprise storage and NAS hard drives' },
     ];
 
+    const DEFAULT_UNIT_TEMPLATES = [
+        { name: 'Pieces', short_name: 'pcs', allow_decimal: false, description: 'Individual count or unit pieces' },
+        { name: 'Feet', short_name: 'ft', allow_decimal: true, description: 'Length measured in feet (ft / fit)' },
+        { name: 'Box', short_name: 'box', allow_decimal: false, description: 'Standard sealed carton or box' },
+        { name: 'Set', short_name: 'set', allow_decimal: false, description: 'Complete matched set or bundle' },
+        { name: 'Kilogram', short_name: 'kg', allow_decimal: true, description: 'Weight measured in kilograms' },
+        { name: 'Meter', short_name: 'm', allow_decimal: true, description: 'Length measured in meters' },
+        { name: 'Packet', short_name: 'pkt', allow_decimal: false, description: 'Retail or bulk packet' },
+    ];
+
+    const units = [
+        ...DEFAULT_UNIT_TEMPLATES.map((u, idx) => ({
+            id: idx + 1,
+            team_id: 1,
+            name: u.name,
+            short_name: u.short_name,
+            allow_decimal: u.allow_decimal,
+            description: u.description,
+            is_active: true,
+        })),
+        ...DEFAULT_UNIT_TEMPLATES.map((u, idx) => ({
+            id: idx + 101,
+            team_id: 2,
+            name: u.name,
+            short_name: u.short_name,
+            allow_decimal: u.allow_decimal,
+            description: u.description,
+            is_active: true,
+        })),
+    ];
+
+    const DEFAULT_PRODUCT_GROUP_TEMPLATES = [
+        { name: 'BABY FOOD', code: 'BF', allow_decimal: false, description: 'Infant formula, baby cereals, and nutrition items' },
+        { name: 'GIFT ITEM', code: 'GI', allow_decimal: false, description: 'Gift boxes, festive packs, and novelty items' },
+        { name: 'GROCERY & DAILY', code: 'GD', allow_decimal: true, description: 'Everyday staples, food items, and household goods' },
+        { name: 'ELECTRONICS', code: 'EL', allow_decimal: false, description: 'Consumer electronics, hardware, and accessories' },
+        { name: 'PERSONAL CARE', code: 'PC', allow_decimal: false, description: 'Cosmetics, toiletries, and hygiene items' },
+    ];
+
+    const productGroups = [
+        ...DEFAULT_PRODUCT_GROUP_TEMPLATES.map((g, idx) => ({
+            id: idx + 1,
+            team_id: 1,
+            name: g.name,
+            code: g.code,
+            allow_decimal: g.allow_decimal,
+            description: g.description,
+            is_active: true,
+        })),
+        ...DEFAULT_PRODUCT_GROUP_TEMPLATES.map((g, idx) => ({
+            id: idx + 101,
+            team_id: 2,
+            name: g.name,
+            code: g.code,
+            allow_decimal: g.allow_decimal,
+            description: g.description,
+            is_active: true,
+        })),
+    ];
+
     const products = [
         {
             id: 1,
@@ -944,6 +1004,12 @@ export function createStore() {
     function getBrand(id, teamId = null) {
         return brands.find((b) => b.id === Number(id) && (teamId === null || Number(b.team_id) === Number(teamId))) || null;
     }
+    function getUnit(id, teamId = null) {
+        return units.find((u) => u.id === Number(id) && (teamId === null || Number(u.team_id) === Number(teamId))) || null;
+    }
+    function getProductGroup(id, teamId = null) {
+        return productGroups.find((g) => g.id === Number(id) && (teamId === null || Number(g.team_id) === Number(teamId))) || null;
+    }
     function getWarehouse(id, teamId = null) {
         return warehouses.find((w) => w.id === Number(id) && (teamId === null || Number(w.team_id) === Number(teamId))) || null;
     }
@@ -979,17 +1045,121 @@ export function createStore() {
             .reduce((sum, sl) => sum + Math.max(0, Number(sl.quantity || 0) - Number(sl.reserved_quantity || 0)), 0);
     }
 
+    function getTeamTaxRule(teamId) {
+        const team = teams.find((t) => Number(t.id) === Number(teamId)) || null;
+        const tc = team?.tax_compliance || {};
+        const rawType = ['exclusive', 'inclusive', 'exempt'].includes(tc.default_vat_type)
+            ? tc.default_vat_type
+            : 'exclusive';
+        const isExempt = tc.business_category === 'exempt' || rawType === 'exempt';
+        const rawRate =
+            tc.default_vat_rate !== undefined && tc.default_vat_rate !== null
+                ? Math.max(0, Math.min(100, Number(tc.default_vat_rate) || 0))
+                : 15;
+        return {
+            tax_rate: isExempt ? 0 : rawRate,
+            tax_type: isExempt ? 'exempt' : rawType,
+            supplementary_duty_rate: Math.max(0, Math.min(500, Number(tc.supplementary_duty_rate || 0))),
+            source: 'Bangladesh VAT & Tax Compliance',
+        };
+    }
+
+    function inferBarcodeMeta(barcode, explicitSource, explicitFormat) {
+        const clean = String(barcode || '').trim();
+        const digitsOnly = /^\d+$/.test(clean);
+        let format = ['EAN-13', 'UPC-A', 'EAN-8', 'CODE-128'].includes(String(explicitFormat || '').toUpperCase())
+            ? String(explicitFormat).toUpperCase()
+            : '';
+        if (!format) {
+            if (digitsOnly && clean.length === 13) format = 'EAN-13';
+            else if (digitsOnly && clean.length === 12) format = 'UPC-A';
+            else if (digitsOnly && clean.length === 8) format = 'EAN-8';
+            else format = 'CODE-128';
+        }
+        let source = ['manufacturer', 'in_house'].includes(String(explicitSource || '').toLowerCase())
+            ? String(explicitSource).toLowerCase()
+            : '';
+        if (!source) {
+            if (digitsOnly && clean.length === 13 && /^2[0-9]/.test(clean)) {
+                source = 'in_house';
+            } else if (digitsOnly && (clean.length === 8 || clean.length === 12 || clean.length === 13 || clean.length === 14)) {
+                source = 'manufacturer';
+            } else {
+                source = 'in_house';
+            }
+        }
+        return { barcode_source: source, barcode_format: format };
+    }
+
+    function computeProductVat(sellingPrice, taxRate, taxType) {
+        const price = Math.max(0, Number(sellingPrice || 0));
+        const rate = Math.max(0, Math.min(100, Number(taxRate || 0)));
+        const type = ['exclusive', 'inclusive', 'exempt'].includes(String(taxType || '').toLowerCase())
+            ? String(taxType).toLowerCase()
+            : 'exclusive';
+        if (type === 'exempt' || rate <= 0 || price <= 0) {
+            return {
+                vat_amount: 0,
+                net_price_excl_vat: Number(price.toFixed(2)),
+                gross_price_incl_vat: Number(price.toFixed(2)),
+            };
+        }
+        if (type === 'inclusive') {
+            const vatAmt = Number(((price * rate) / (100 + rate)).toFixed(2));
+            return {
+                vat_amount: vatAmt,
+                net_price_excl_vat: Number((price - vatAmt).toFixed(2)),
+                gross_price_incl_vat: Number(price.toFixed(2)),
+            };
+        }
+        const vatAmt = Number(((price * rate) / 100).toFixed(2));
+        return {
+            vat_amount: vatAmt,
+            net_price_excl_vat: Number(price.toFixed(2)),
+            gross_price_incl_vat: Number((price + vatAmt).toFixed(2)),
+        };
+    }
+
     function hydrateProduct(p) {
         if (!p || !p.id) return p;
         const tid = p.team_id ?? null;
         const totalStock = getProductStock(p.id, null, tid);
+        const sellingPrice = Number(p.selling_price ?? p.unit_price ?? 0);
+        const costPrice = Number(p.cost_price ?? 0);
+        const isActive = p.is_active !== false;
+        const taxRule = tid !== null ? getTeamTaxRule(tid) : { tax_rate: Number(p.tax_rate ?? 0), tax_type: p.tax_type || 'exclusive' };
+        const hasExplicitTaxRate = p.tax_rate !== undefined && p.tax_rate !== null && p.tax_rate !== '';
+        const effectiveTaxRate = hasExplicitTaxRate
+            ? Math.max(0, Math.min(100, Number(p.tax_rate) || 0))
+            : taxRule.tax_rate;
+        const effectiveTaxType = ['exclusive', 'inclusive', 'exempt'].includes(String(p.tax_type || '').toLowerCase())
+            ? String(p.tax_type).toLowerCase()
+            : taxRule.tax_type;
+        const barcodeMeta = inferBarcodeMeta(p.barcode, p.barcode_source, p.barcode_format);
+        const vatCalc = computeProductVat(sellingPrice, effectiveTaxRate, effectiveTaxType);
         return {
             ...p,
-            selling_price: Number(p.selling_price ?? p.unit_price ?? 0),
-            unit_price: Number(p.unit_price ?? p.selling_price ?? 0),
-            cost_price: Number(p.cost_price ?? 0),
+            product_code: p.product_code || `PRD-${String(p.id).padStart(4, '0')}`,
+            product_type: p.product_type || 'simple',
+            size_style: p.size_style || '',
+            barcode_source: barcodeMeta.barcode_source,
+            barcode_format: barcodeMeta.barcode_format,
+            alternate_barcode: String(p.alternate_barcode || '').trim(),
+            tax_rate: effectiveTaxRate,
+            tax_type: effectiveTaxType,
+            vat_amount: vatCalc.vat_amount,
+            net_price_excl_vat: vatCalc.net_price_excl_vat,
+            gross_price_incl_vat: vatCalc.gross_price_incl_vat,
+            selling_price: sellingPrice,
+            unit_price: Number(p.unit_price ?? sellingPrice),
+            cost_price: costPrice,
+            mrp: Number(p.mrp ?? sellingPrice),
+            is_active: isActive,
+            status: isActive ? 'ACTIVE' : 'INACTIVE',
             category: getCategory(p.category_id, tid),
             brand: getBrand(p.brand_id, tid),
+            product_group: p.product_group_id ? getProductGroup(p.product_group_id, tid) : null,
+            supplier: p.supplier_id ? getSupplier(p.supplier_id, tid) : null,
             total_stock: totalStock,
             total_on_hand: totalStock,
             available_stock: getProductAvailable(p.id, null, tid),
@@ -1435,6 +1605,8 @@ export function createStore() {
         warehouses,
         categories,
         brands,
+        units,
+        productGroups,
         products,
         stockLevels,
         stockMovements,
@@ -1543,6 +1715,44 @@ export function createStore() {
             );
         }
         initializeChartOfAccountsForTeam(teamId);
+        ensureDefaultUnitsForTeam(teamId);
+        ensureDefaultProductGroupsForTeam(teamId);
+    }
+
+    function ensureDefaultProductGroupsForTeam(teamId) {
+        const tid = Number(teamId);
+        if (!tid) return [];
+        const existing = productGroups.filter((g) => Number(g.team_id) === tid);
+        if (existing.length > 0) return existing;
+        const created = DEFAULT_PRODUCT_GROUP_TEMPLATES.map((tpl) => ({
+            id: genId(),
+            team_id: tid,
+            name: tpl.name,
+            code: tpl.code,
+            allow_decimal: tpl.allow_decimal,
+            description: tpl.description,
+            is_active: true,
+        }));
+        productGroups.push(...created);
+        return created;
+    }
+
+    function ensureDefaultUnitsForTeam(teamId) {
+        const tid = Number(teamId);
+        if (!tid) return [];
+        const existing = units.filter((u) => Number(u.team_id) === tid);
+        if (existing.length > 0) return existing;
+        const created = DEFAULT_UNIT_TEMPLATES.map((tpl) => ({
+            id: genId(),
+            team_id: tid,
+            name: tpl.name,
+            short_name: tpl.short_name,
+            allow_decimal: tpl.allow_decimal,
+            description: tpl.description,
+            is_active: true,
+        }));
+        units.push(...created);
+        return created;
     }
 
     function loadFromDisk() {
@@ -1668,7 +1878,64 @@ export function createStore() {
         };
     }
 
+    function normalizePurchaseOrdersUnitCostOnly() {
+        let changed = false;
+        for (const po of purchaseOrders) {
+            if (!po || typeof po !== 'object') continue;
+            const items = Array.isArray(po.items) ? po.items : [];
+            const hasHeaderTax = Number(po.tax_amount || 0) > 0;
+            const hasItemTax = items.some((it) => Number(it.tax_amount || 0) > 0);
+            if (!hasHeaderTax && !hasItemTax) continue;
+
+            let grossSubtotal = 0;
+            let totalLineDiscount = 0;
+            for (const it of items) {
+                const qty = Math.max(0, Number(it.quantity || 0));
+                const cost = Math.max(0, Number(it.unit_cost || 0));
+                const disc = Math.max(0, Number(it.discount || 0));
+                const grossLine = qty * cost;
+                const netLine = Math.max(0, Number((grossLine - disc).toFixed(2)));
+                grossSubtotal += grossLine;
+                totalLineDiscount += disc;
+
+                // Preserve tax_percent on item & sync to product for sales VAT tracking,
+                // while removing tax_amount from vendor purchase cost.
+                if ((it.tax_percent === undefined || it.tax_percent === null) && Number(it.tax_amount || 0) > 0 && netLine > 0) {
+                    it.tax_percent = Number(((Number(it.tax_amount) / netLine) * 100).toFixed(2));
+                }
+                const prod = getProduct(it.product_id, po.team_id);
+                if (prod && Number(it.tax_percent || 0) > 0 && (prod.tax_rate === undefined || prod.tax_rate === null)) {
+                    prod.tax_rate = Number(it.tax_percent);
+                }
+                it.tax_amount = 0;
+                it.total_cost = netLine;
+                it.line_total = netLine;
+            }
+
+            grossSubtotal = Number(grossSubtotal.toFixed(2));
+            const headerDiscount = Math.max(0, Number(po.header_discount || 0));
+            const discountTotal = Number((totalLineDiscount + headerDiscount).toFixed(2));
+            const shippingCost = Math.max(0, Number(po.shipping_cost || 0));
+            const otherCost = Math.max(0, Number(po.other_cost || 0));
+            const netTotal = Math.max(0, Number((grossSubtotal - discountTotal + shippingCost + otherCost).toFixed(2)));
+            const paid = Math.min(netTotal, Math.max(0, Number(po.paid_amount || 0)));
+            const due = Math.max(0, Number((netTotal - paid).toFixed(2)));
+
+            po.subtotal = grossSubtotal;
+            po.tax_amount = 0;
+            po.total_amount = netTotal;
+            po.paid_amount = paid;
+            po.due_amount = due;
+            po.payment_status = due <= 0 ? 'paid' : paid > 0 ? 'partial' : 'unpaid';
+            changed = true;
+        }
+        if (changed) {
+            persist({ skipRevision: true });
+        }
+    }
+
     loadFromDisk();
+    normalizePurchaseOrdersUnitCostOnly();
 
     return {
         genId,
@@ -1681,6 +1948,8 @@ export function createStore() {
         hydrateCloudSnapshot,
         getSyncMeta,
         ensureTenantDefaults,
+        ensureDefaultUnitsForTeam,
+        ensureDefaultProductGroupsForTeam,
         forTeam,
         plans,
         teams,
@@ -1688,6 +1957,8 @@ export function createStore() {
         warehouses,
         categories,
         brands,
+        units,
+        productGroups,
         products,
         stockLevels,
         stockMovements,
@@ -1715,12 +1986,16 @@ export function createStore() {
         sessions,
         getCategory,
         getBrand,
+        getUnit,
+        getProductGroup,
         getWarehouse,
         getCustomer,
         getSupplier,
         getProduct,
         getProductStock,
         getProductAvailable,
+        getTeamTaxRule,
+        computeProductVat,
         hydrateProduct,
         hydrateSalesOrder,
         hydratePurchaseOrder,

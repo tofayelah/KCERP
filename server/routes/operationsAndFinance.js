@@ -12,6 +12,7 @@ import {
     isTeamOwner,
     getUserTeamRoleKey,
 } from '../rolePermissions.js';
+import { renderModernVoucherHtml, fmtMoney } from '../utils/modernVoucherRenderer.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BRANDING_UPLOAD_DIR = path.resolve(__dirname, '../../public/uploads/branding');
@@ -261,7 +262,64 @@ export function createOperationsAndFinanceRouter(store, inertia) {
         const teamId = getTeamId(req);
         const ticket = store.serviceTickets.find((t) => t.id === Number(req.params.ticket) && Number(t.team_id) === teamId);
         if (!ticket) return res.status(404).send('Not found');
-        return res.send(`<html><body style="font-family:sans-serif;padding:32px;"><h2>Service Ticket #${ticket.ticket_number}</h2><p>Device: ${ticket.device_name}</p><p>Status: ${ticket.status}</p><p>Total: ৳${ticket.total_amount}</p><button onclick="window.print()">Print</button></body></html>`);
+        const team = req.currentTeam || {};
+        const brandName = team.name || store.siteSettings?.brand_name || 'RetailCore';
+        const isToken = req.path.endsWith('/token');
+        const totalAmt = Number(ticket.total_amount || 0);
+        return res.send(
+            renderModernVoucherHtml({
+                documentType: isToken ? 'Service Job Token' : 'Service Repair Invoice',
+                documentNo: ticket.ticket_number || `SRV-${ticket.id}`,
+                status: ticket.status || 'OPEN',
+                issueDate: ticket.received_date || store.todayStr(),
+                company: {
+                    name: brandName,
+                    legal_name: team.legal_name || brandName,
+                    address: team.address || '',
+                    phone: team.phone || '',
+                    email: team.email || '',
+                    bin_number: team.bin_number || team.tax_id || '',
+                    logo_url: team.logo_url || null,
+                    invoice_footer: team.invoice_footer || '',
+                    currency_symbol: team.currency_symbol || '৳',
+                },
+                partyTitle: 'Customer / Device Owner',
+                party: {
+                    name: ticket.customer_name || 'Service Client',
+                    phone: ticket.customer_phone || '',
+                },
+                metaTitle: 'Equipment Details',
+                metaRows: [
+                    { label: 'Device', value: ticket.device_name || '—' },
+                    ...(ticket.serial_number ? [{ label: 'Serial / IMEI', value: ticket.serial_number, mono: true }] : []),
+                    ...(ticket.technician_name ? [{ label: 'Technician', value: ticket.technician_name }] : []),
+                ],
+                paymentTitle: 'Ticket Timeline',
+                paymentRows: [
+                    { label: 'Received Date', value: ticket.received_date || store.todayStr(), mono: true },
+                    { label: 'Job Status', value: String(ticket.status || 'OPEN').toUpperCase() },
+                ],
+                priceColumnLabel: 'Service Charge',
+                rows: [
+                    {
+                        name: ticket.device_name || 'Repair Service',
+                        size_style: ticket.issue_description || '',
+                        qty: 1,
+                        unit: 'JOB',
+                        price: totalAmt,
+                        total: totalAmt,
+                    },
+                ],
+                summaryLines: [
+                    { label: 'Total Service Fee', amount: totalAmt, type: 'subtotal' },
+                ],
+                wordsAmount: totalAmt,
+                wordsLabel: 'Service Amount in Words',
+                notes: ticket.issue_description || 'Please present this voucher when collecting your serviced device.',
+                signatures: ['Service Desk', 'Lead Technician', 'Customer Signature'],
+                autoPrint: req.query.print === '1',
+            })
+        );
     });
 
     // ==================== PROJECTS & COSTING ====================
@@ -447,7 +505,63 @@ export function createOperationsAndFinanceRouter(store, inertia) {
         const teamId = getTeamId(req);
         const p = store.projects.find((x) => x.id === Number(req.params.project) && Number(x.team_id) === teamId);
         if (!p) return res.status(404).send('Not found');
-        return res.send(`<html><body style="font-family:sans-serif;padding:32px;"><h2>Project Bill: ${p.name}</h2><p>Code: ${p.project_code} | Client: ${p.client_name}</p><p>Billed: ৳${p.total_billed}</p><button onclick="window.print()">Print</button></body></html>`);
+        const team = req.currentTeam || {};
+        const brandName = team.name || store.siteSettings?.brand_name || 'RetailCore';
+        const billedAmt = Number(p.total_billed || 0);
+        const budgetAmt = Number(p.budget || 0);
+        return res.send(
+            renderModernVoucherHtml({
+                documentType: 'Project Billing Invoice',
+                documentNo: p.project_code || `PRJ-${p.id}`,
+                status: p.status || 'ACTIVE',
+                issueDate: store.todayStr(),
+                company: {
+                    name: brandName,
+                    legal_name: team.legal_name || brandName,
+                    address: team.address || '',
+                    phone: team.phone || '',
+                    email: team.email || '',
+                    bin_number: team.bin_number || team.tax_id || '',
+                    logo_url: team.logo_url || null,
+                    invoice_footer: team.invoice_footer || '',
+                    currency_symbol: team.currency_symbol || '৳',
+                },
+                partyTitle: 'Bill To (Client)',
+                party: {
+                    name: p.client_name || 'Client',
+                },
+                metaTitle: 'Project Reference',
+                metaRows: [
+                    { label: 'Project Name', value: p.name || '—' },
+                    { label: 'Project Code', value: p.project_code || `PRJ-${p.id}`, mono: true },
+                ],
+                paymentTitle: 'Schedule',
+                paymentRows: [
+                    { label: 'Start Date', value: p.start_date || '—', mono: true },
+                    { label: 'End Date', value: p.end_date || '—', mono: true },
+                ],
+                priceColumnLabel: 'Contract Value',
+                rows: [
+                    {
+                        name: p.name || 'Project Milestone Billing',
+                        size_style: p.project_code || '',
+                        qty: 1,
+                        unit: 'LOT',
+                        price: billedAmt,
+                        total: billedAmt,
+                    },
+                ],
+                summaryLines: [
+                    ...(budgetAmt > 0 ? [{ label: 'Allocated Project Budget', amount: budgetAmt }] : []),
+                    { label: 'Total Billed Amount', amount: billedAmt, type: 'subtotal' },
+                ],
+                wordsAmount: billedAmt,
+                wordsLabel: 'Billed Amount in Words',
+                notes: p.description || 'Project billing voucher issued per agreed milestone schedule.',
+                signatures: ['Project Manager', 'Accounts Department', 'Client Acceptance'],
+                autoPrint: req.query.print === '1',
+            })
+        );
     });
 
     // ==================== HR & PAYROLL ====================
@@ -580,7 +694,66 @@ export function createOperationsAndFinanceRouter(store, inertia) {
         const p = store.payrolls.find((x) => x.id === Number(req.params.payroll) && Number(x.team_id) === teamId);
         if (!p) return res.status(404).send('Not found');
         const emp = store.forTeam(store.employees, teamId).find((e) => e.id === p.employee_id) || null;
-        return res.send(`<html><body style="font-family:sans-serif;padding:32px;"><h2>Salary Slip - ${p.month}</h2><p>Employee: ${emp?.name || 'Staff'}</p><p>Net Salary: ৳${Number(p.net_salary).toLocaleString()}</p><p>Status: ${p.status}</p><button onclick="window.print()">Print</button></body></html>`);
+        const team = req.currentTeam || {};
+        const brandName = team.name || store.siteSettings?.brand_name || 'RetailCore';
+        const sym = team.currency_symbol || '৳';
+        const basicSalary = Number(p.basic_salary ?? emp?.salary ?? p.net_salary ?? 0);
+        const allowances = Number(p.allowances || p.bonus || 0);
+        const deductions = Number(p.deductions || 0);
+        const netSalary = Number(p.net_salary || 0);
+        return res.send(
+            renderModernVoucherHtml({
+                documentType: 'Employee Salary Voucher',
+                documentNo: `PAY-${p.month || ''}-${p.id}`,
+                status: p.status || 'PAID',
+                issueDate: p.paid_at || store.todayStr(),
+                company: {
+                    name: brandName,
+                    legal_name: team.legal_name || brandName,
+                    address: team.address || '',
+                    phone: team.phone || '',
+                    email: team.email || '',
+                    bin_number: team.bin_number || team.tax_id || '',
+                    logo_url: team.logo_url || null,
+                    invoice_footer: team.invoice_footer || '',
+                    currency_symbol: sym,
+                },
+                partyTitle: 'Employee Details',
+                party: {
+                    name: emp?.name || 'Staff Member',
+                    code: emp?.employee_code || '',
+                    phone: emp?.phone || '',
+                    email: emp?.email || '',
+                },
+                metaTitle: 'Employment Info',
+                metaRows: [
+                    { label: 'Department', value: emp?.department || 'General' },
+                    { label: 'Designation', value: emp?.designation || 'Staff' },
+                ],
+                paymentTitle: 'Pay Period',
+                paymentRows: [
+                    { label: 'Salary Month', value: p.month || '—', mono: true },
+                    { label: 'Disbursement Status', value: String(p.status || 'PAID').toUpperCase() },
+                ],
+                priceColumnLabel: 'Amount',
+                rows: [
+                    { name: 'Basic Salary', size_style: p.month || '', qty: 1, unit: 'MO', price: basicSalary, total: basicSalary },
+                    ...(allowances > 0
+                        ? [{ name: 'Allowances & Bonus', size_style: '', qty: 1, unit: 'MO', price: allowances, total: allowances }]
+                        : []),
+                ],
+                summaryLines: [
+                    { label: 'Gross Earnings', amount: basicSalary + allowances },
+                    ...(deductions > 0 ? [{ label: 'Deductions (-)', value: `-${fmtMoney(deductions, sym)}`, type: 'discount' }] : []),
+                    { label: 'Net Payable Salary', amount: netSalary, type: 'subtotal' },
+                ],
+                wordsAmount: netSalary,
+                wordsLabel: 'Net Salary in Words',
+                notes: 'Computer-generated salary disbursement voucher.',
+                signatures: ['HR / Payroll Officer', 'Finance Director', 'Employee Signature'],
+                autoPrint: req.query.print === '1',
+            })
+        );
     });
 
     // ==================== BANK & EXPENSES ====================
@@ -1319,6 +1492,457 @@ export function createOperationsAndFinanceRouter(store, inertia) {
         return inertiaRedirect(req, res, '/settings/company', { success: 'Report letterhead removed.' });
     });
 
+    // ==================== BANGLADESH VAT & TAX COMPLIANCE ====================
+    const DEFAULT_BD_VAT_SLABS = [
+        { id: 1, name: 'Standard VAT (General Goods & Services)', code: 'STD-15', vat_rate: 15, sd_rate: 0, rebate_eligible: true, is_active: true, is_system: true },
+        { id: 2, name: 'Retail & Local Trading (Truncated)', code: 'RET-5', vat_rate: 5, sd_rate: 0, rebate_eligible: false, is_active: true, is_system: true },
+        { id: 3, name: 'Restaurant / Service (Truncated)', code: 'SVC-7.5', vat_rate: 7.5, sd_rate: 0, rebate_eligible: false, is_active: true, is_system: true },
+        { id: 4, name: 'Specialized Services (Truncated)', code: 'SPC-10', vat_rate: 10, sd_rate: 0, rebate_eligible: false, is_active: true, is_system: true },
+        { id: 5, name: 'Turnover Tax (Tk 50L - 3Cr)', code: 'TOT-4', vat_rate: 4, sd_rate: 0, rebate_eligible: false, is_active: true, is_system: true },
+        { id: 6, name: 'Zero-Rated Export / Deemed Export', code: 'EXP-0', vat_rate: 0, sd_rate: 0, rebate_eligible: true, is_active: true, is_system: true },
+        { id: 7, name: 'VAT Exempted Essential Goods', code: 'EXM-0', vat_rate: 0, sd_rate: 0, rebate_eligible: false, is_active: true, is_system: true },
+    ];
+
+    function getTeamTaxCompliance(team) {
+        const existing = team?.tax_compliance && typeof team.tax_compliance === 'object' ? team.tax_compliance : {};
+        return {
+            vat_registered: existing.vat_registered !== undefined ? Boolean(existing.vat_registered) : true,
+            bin_number: String(existing.bin_number ?? team?.tax_id ?? '').trim(),
+            etin_number: String(existing.etin_number ?? '').trim(),
+            vat_commissionerate: String(existing.vat_commissionerate || 'Customs, Excise & VAT Commissionerate, Dhaka (South)'),
+            vat_circle: String(existing.vat_circle || 'Circle-1 (Dhanmondi)'),
+            business_category: ['standard_vat', 'truncated_retail', 'turnover_tax', 'exempt'].includes(existing.business_category)
+                ? existing.business_category
+                : 'standard_vat',
+            filing_frequency: ['monthly', 'quarterly'].includes(existing.filing_frequency) ? existing.filing_frequency : 'monthly',
+            trade_license_no: String(existing.trade_license_no || '').trim(),
+            irc_erc_no: String(existing.irc_erc_no || '').trim(),
+            default_vat_rate: Number(existing.default_vat_rate ?? 15),
+            default_vat_type: ['exclusive', 'inclusive', 'exempt'].includes(existing.default_vat_type) ? existing.default_vat_type : 'exclusive',
+            supplementary_duty_rate: Number(existing.supplementary_duty_rate ?? 0),
+            enable_input_tax_rebate: existing.enable_input_tax_rebate !== undefined ? Boolean(existing.enable_input_tax_rebate) : true,
+            apply_vds: Boolean(existing.apply_vds),
+            default_vds_rate: Number(existing.default_vds_rate ?? 7.5),
+            apply_ait: Boolean(existing.apply_ait),
+            default_ait_rate: Number(existing.default_ait_rate ?? 5),
+            mushak_63_enabled: existing.mushak_63_enabled !== undefined ? Boolean(existing.mushak_63_enabled) : true,
+            mushak_63_prefix: String(existing.mushak_63_prefix || 'M63-').trim(),
+            mushak_61_tracking: existing.mushak_61_tracking !== undefined ? Boolean(existing.mushak_61_tracking) : true,
+            mushak_62_tracking: existing.mushak_62_tracking !== undefined ? Boolean(existing.mushak_62_tracking) : true,
+            efd_sdc_enabled: Boolean(existing.efd_sdc_enabled),
+            efd_device_id: String(existing.efd_device_id || '').trim(),
+            invoice_declaration: String(
+                existing.invoice_declaration ||
+                    'Certified that the particulars given above are true and correct under the Bangladesh VAT & Supplementary Duty Act, 2012.'
+            ),
+            vat_slabs:
+                Array.isArray(existing.vat_slabs) && existing.vat_slabs.length > 0
+                    ? existing.vat_slabs
+                    : DEFAULT_BD_VAT_SLABS.map((s) => ({ ...s })),
+            treasury_challans: Array.isArray(existing.treasury_challans) ? existing.treasury_challans : [],
+        };
+    }
+
+    function computeMushakFilingDeadline(periodStr) {
+        const match = String(periodStr || '').match(/^(\d{4})-(\d{2})$/);
+        const now = new Date();
+        const year = match ? Number(match[1]) : now.getFullYear();
+        const month = match ? Number(match[2]) : now.getMonth() + 1;
+        const nextMonth = month === 12 ? 1 : month + 1;
+        const nextYear = month === 12 ? year + 1 : year;
+        const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+        return `15 ${monthNames[nextMonth - 1]} ${nextYear}`;
+    }
+
+    function buildBdTaxComplianceSummary(team, periodParam) {
+        const compliance = getTeamTaxCompliance(team);
+        const now = new Date();
+        const defaultPeriod = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+        const period = /^\d{4}-\d{2}$/.test(String(periodParam || '')) ? String(periodParam) : defaultPeriod;
+        const teamId = Number(team.id);
+
+        const defaultRate = compliance.business_category === 'exempt' ? 0 : Number(compliance.default_vat_rate || 0);
+
+        const periodSales = store
+            .forTeam(store.salesOrders, teamId)
+            .filter((o) => String(o.order_date || o.created_at || '').slice(0, 7) === period && o.status !== 'cancelled')
+            .map((o) => {
+                const customer = o.customer_id ? store.getCustomer(o.customer_id, teamId) : null;
+                const subtotal = Number(o.subtotal ?? o.total_amount ?? 0);
+                const explicitTax = Number(o.tax_amount ?? 0);
+                const itemsTax = (o.items || []).reduce((sum, it) => {
+                    if (Number(it.tax_amount || 0) > 0) return sum + Number(it.tax_amount);
+                    const prod = store.getProduct(it.product_id, teamId);
+                    const rate = Number(it.tax_rate ?? prod?.tax_rate ?? 0);
+                    const lineVal = Number(it.total_price ?? Number(it.quantity || 0) * Number(it.unit_price || 0));
+                    if (rate <= 0 || lineVal <= 0) return sum;
+                    const tType = String(it.tax_type || prod?.tax_type || compliance.default_vat_type || 'exclusive').toLowerCase();
+                    if (tType === 'exempt') return sum;
+                    return sum + (tType === 'inclusive' ? (lineVal * rate) / (100 + rate) : (lineVal * rate) / 100);
+                }, 0);
+                const computedVat =
+                    explicitTax > 0
+                        ? explicitTax
+                        : itemsTax > 0
+                        ? Number(itemsTax.toFixed(2))
+                        : compliance.default_vat_type === 'inclusive' && defaultRate > 0
+                        ? Number(((subtotal * defaultRate) / (100 + defaultRate)).toFixed(2))
+                        : compliance.default_vat_type === 'exclusive' && defaultRate > 0
+                        ? Number(((subtotal * defaultRate) / 100).toFixed(2))
+                        : 0;
+                return {
+                    id: o.id,
+                    date: String(o.order_date || o.created_at || '').slice(0, 10),
+                    invoice_no: o.order_number || `${compliance.mushak_63_prefix}${o.id}`,
+                    party_name: customer?.name || 'Walk-in Customer',
+                    party_bin: customer?.tax_number || 'Unregistered / Retail',
+                    taxable_value: subtotal,
+                    vat_rate: computedVat > 0 && subtotal > 0 ? Number(((computedVat / subtotal) * 100).toFixed(1)) : defaultRate,
+                    vat_amount: computedVat,
+                    total_amount: Number(o.total_amount ?? subtotal + computedVat),
+                };
+            });
+
+        // Product purchases never calculate VAT/Tax for vendors (unit cost only); VAT is tracked for Product Sales -> Govt payable
+        const periodPurchases = store
+            .forTeam(store.purchaseOrders, teamId)
+            .filter((po) => String(po.order_date || po.created_at || '').slice(0, 7) === period && po.status !== 'cancelled')
+            .map((po) => {
+                const supplier = po.supplier_id ? store.getSupplier(po.supplier_id, teamId) : null;
+                const items = Array.isArray(po.items) ? po.items : [];
+                const itemsGross = items.reduce((s, it) => s + Number(it.quantity || 0) * Number(it.unit_cost || 0), 0);
+                const subtotal = items.length > 0 ? itemsGross : Number(po.subtotal ?? po.total_amount ?? 0);
+                const discount = Number(po.discount_amount || 0);
+                const charges = Number(po.shipping_cost || 0) + Number(po.other_cost || 0);
+                const unitCostTotal = Math.max(0, Number((subtotal - discount + charges).toFixed(2)));
+                return {
+                    id: po.id,
+                    date: String(po.order_date || po.created_at || '').slice(0, 10),
+                    invoice_no: po.order_number || `PO-${po.id}`,
+                    party_name: supplier?.name || 'Local Supplier',
+                    party_bin: supplier?.tax_number || 'N/A',
+                    taxable_value: unitCostTotal,
+                    vat_rate: 0,
+                    vat_amount: 0,
+                    total_amount: unitCostTotal,
+                };
+            });
+
+        const taxableSales = periodSales.reduce((s, r) => s + Number(r.taxable_value || 0), 0);
+        const outputVat = periodSales.reduce((s, r) => s + Number(r.vat_amount || 0), 0);
+        const taxablePurchases = periodPurchases.reduce((s, r) => s + Number(r.taxable_value || 0), 0);
+        const rawInputVat = 0;
+        const eligibleInputVat = 0;
+        const netVatPayable = Math.max(0, Number(outputVat.toFixed(2)));
+        const carryForwardCredit = 0;
+
+        const periodChallans = compliance.treasury_challans.filter((c) => String(c.tax_period || '') === period);
+        const challanPaidTotal = periodChallans
+            .filter((c) => c.status !== 'pending')
+            .reduce((s, c) => s + Number(c.amount || 0), 0);
+        const balanceDue = Math.max(0, Number((netVatPayable - challanPaidTotal).toFixed(2)));
+
+        return {
+            period,
+            filing_deadline: computeMushakFilingDeadline(period),
+            taxable_sales: Number(taxableSales.toFixed(2)),
+            output_vat: Number(outputVat.toFixed(2)),
+            sales_count: periodSales.length,
+            taxable_purchases: Number(taxablePurchases.toFixed(2)),
+            input_vat: Number(rawInputVat.toFixed(2)),
+            eligible_input_vat: Number(eligibleInputVat.toFixed(2)),
+            purchases_count: periodPurchases.length,
+            net_vat_payable: netVatPayable,
+            carry_forward_credit: carryForwardCredit,
+            challan_paid_total: Number(challanPaidTotal.toFixed(2)),
+            balance_due: balanceDue,
+            mushak_61_rows: periodPurchases,
+            mushak_62_rows: periodSales,
+        };
+    }
+
+    router.get('/settings/tax-compliance', (req, res) => {
+        const team = req.currentTeam;
+        if (!team) return res.redirect('/admin');
+        const compliance = getTeamTaxCompliance(team);
+        const summary = buildBdTaxComplianceSummary(team, req.query.period);
+        return renderInertia(req, res, 'Settings/TaxCompliance', {
+            compliance,
+            summary,
+            company: {
+                name: team.legal_name || team.name || 'Company',
+                address: team.company_address || '',
+                currency_symbol: team.currency_symbol || '৳',
+            },
+        });
+    });
+
+    const updateTaxCompliance = (req, res) => {
+        const isJson = !req.headers['x-inertia'] && String(req.headers.accept || '').toLowerCase().includes('application/json');
+        const team = req.currentTeam;
+        if (!team) {
+            if (isJson) return res.status(403).json({ message: 'No active workspace.' });
+            return inertiaRedirect(req, res, '/admin', { error: 'No active workspace.' });
+        }
+
+        const body = req.body || {};
+        const current = getTeamTaxCompliance(team);
+
+        const binClean = body.bin_number !== undefined ? String(body.bin_number || '').trim() : current.bin_number;
+        const binDigits = binClean.replace(/[^0-9]/g, '');
+        if (binClean && binDigits.length !== 13) {
+            const msg = 'Bangladesh NBR BIN must contain exactly 13 digits (e.g., 001234567-0101).';
+            if (isJson) return res.status(422).json({ message: msg });
+            return inertiaRedirect(req, res, '/settings/tax-compliance', { error: msg });
+        }
+
+        const etinClean = body.etin_number !== undefined ? String(body.etin_number || '').trim() : current.etin_number;
+        const etinDigits = etinClean.replace(/[^0-9]/g, '');
+        if (etinClean && etinDigits.length !== 12) {
+            const msg = 'Bangladesh e-TIN must contain exactly 12 digits.';
+            if (isJson) return res.status(422).json({ message: msg });
+            return inertiaRedirect(req, res, '/settings/tax-compliance', { error: msg });
+        }
+
+        const sanitizedSlabs = Array.isArray(body.vat_slabs)
+            ? body.vat_slabs
+                  .filter((s) => s && String(s.name || '').trim())
+                  .map((s, idx) => ({
+                      id: Number(s.id) || store.genId() + idx,
+                      name: String(s.name).trim(),
+                      code: String(s.code || `VAT-${idx + 1}`).trim().toUpperCase(),
+                      vat_rate: Math.max(0, Math.min(100, Number(s.vat_rate || 0))),
+                      sd_rate: Math.max(0, Math.min(500, Number(s.sd_rate || 0))),
+                      rebate_eligible: Boolean(s.rebate_eligible),
+                      is_active: s.is_active !== false,
+                      is_system: Boolean(s.is_system),
+                  }))
+            : current.vat_slabs;
+
+        const nextCompliance = {
+            ...current,
+            vat_registered: body.vat_registered !== undefined ? Boolean(body.vat_registered) : current.vat_registered,
+            bin_number: binClean,
+            etin_number: etinClean,
+            vat_commissionerate:
+                body.vat_commissionerate !== undefined ? String(body.vat_commissionerate).trim() : current.vat_commissionerate,
+            vat_circle: body.vat_circle !== undefined ? String(body.vat_circle).trim() : current.vat_circle,
+            business_category: ['standard_vat', 'truncated_retail', 'turnover_tax', 'exempt'].includes(body.business_category)
+                ? body.business_category
+                : current.business_category,
+            filing_frequency: ['monthly', 'quarterly'].includes(body.filing_frequency)
+                ? body.filing_frequency
+                : current.filing_frequency,
+            trade_license_no: body.trade_license_no !== undefined ? String(body.trade_license_no).trim() : current.trade_license_no,
+            irc_erc_no: body.irc_erc_no !== undefined ? String(body.irc_erc_no).trim() : current.irc_erc_no,
+            default_vat_rate:
+                body.default_vat_rate !== undefined
+                    ? Math.max(0, Math.min(100, Number(body.default_vat_rate) || 0))
+                    : current.default_vat_rate,
+            default_vat_type: ['exclusive', 'inclusive', 'exempt'].includes(body.default_vat_type)
+                ? body.default_vat_type
+                : current.default_vat_type,
+            supplementary_duty_rate:
+                body.supplementary_duty_rate !== undefined
+                    ? Math.max(0, Math.min(500, Number(body.supplementary_duty_rate) || 0))
+                    : current.supplementary_duty_rate,
+            enable_input_tax_rebate:
+                body.enable_input_tax_rebate !== undefined ? Boolean(body.enable_input_tax_rebate) : current.enable_input_tax_rebate,
+            apply_vds: body.apply_vds !== undefined ? Boolean(body.apply_vds) : current.apply_vds,
+            default_vds_rate:
+                body.default_vds_rate !== undefined
+                    ? Math.max(0, Math.min(100, Number(body.default_vds_rate) || 0))
+                    : current.default_vds_rate,
+            apply_ait: body.apply_ait !== undefined ? Boolean(body.apply_ait) : current.apply_ait,
+            default_ait_rate:
+                body.default_ait_rate !== undefined
+                    ? Math.max(0, Math.min(100, Number(body.default_ait_rate) || 0))
+                    : current.default_ait_rate,
+            mushak_63_enabled:
+                body.mushak_63_enabled !== undefined ? Boolean(body.mushak_63_enabled) : current.mushak_63_enabled,
+            mushak_63_prefix:
+                body.mushak_63_prefix !== undefined
+                    ? String(body.mushak_63_prefix || 'M63-').trim()
+                    : current.mushak_63_prefix,
+            mushak_61_tracking:
+                body.mushak_61_tracking !== undefined ? Boolean(body.mushak_61_tracking) : current.mushak_61_tracking,
+            mushak_62_tracking:
+                body.mushak_62_tracking !== undefined ? Boolean(body.mushak_62_tracking) : current.mushak_62_tracking,
+            efd_sdc_enabled: body.efd_sdc_enabled !== undefined ? Boolean(body.efd_sdc_enabled) : current.efd_sdc_enabled,
+            efd_device_id: body.efd_device_id !== undefined ? String(body.efd_device_id).trim() : current.efd_device_id,
+            invoice_declaration:
+                body.invoice_declaration !== undefined ? String(body.invoice_declaration).trim() : current.invoice_declaration,
+            vat_slabs: sanitizedSlabs,
+            treasury_challans: current.treasury_challans,
+        };
+
+        team.tax_compliance = nextCompliance;
+        if (binClean) team.tax_id = binClean;
+
+        const appliedTaxRule = store.getTeamTaxRule(team.id);
+        store.forTeam(store.products, team.id).forEach((prod) => {
+            const sellingPrice = Number(prod.selling_price ?? prod.unit_price ?? 0);
+            const vatCalc = store.computeProductVat(sellingPrice, appliedTaxRule.tax_rate, appliedTaxRule.tax_type);
+            prod.tax_rate = appliedTaxRule.tax_rate;
+            prod.tax_type = appliedTaxRule.tax_type;
+            prod.vat_amount = vatCalc.vat_amount;
+            prod.net_price_excl_vat = vatCalc.net_price_excl_vat;
+            prod.gross_price_incl_vat = vatCalc.gross_price_incl_vat;
+        });
+
+        store.persist();
+
+        const summary = buildBdTaxComplianceSummary(team, req.query.period || body.period);
+        if (isJson) {
+            return res.json({
+                compliance: nextCompliance,
+                summary,
+                message: 'Bangladesh VAT & Tax Compliance settings saved.',
+            });
+        }
+        return inertiaRedirect(req, res, '/settings/tax-compliance', {
+            success: 'Bangladesh VAT & Tax Compliance settings saved.',
+        });
+    };
+
+    router.put('/settings/tax-compliance', updateTaxCompliance);
+    router.post('/settings/tax-compliance', updateTaxCompliance);
+
+    router.post('/settings/tax-compliance/challans', (req, res) => {
+        const isJson = !req.headers['x-inertia'] && String(req.headers.accept || '').toLowerCase().includes('application/json');
+        const team = req.currentTeam;
+        if (!team) {
+            if (isJson) return res.status(403).json({ message: 'No active workspace.' });
+            return inertiaRedirect(req, res, '/admin', { error: 'No active workspace.' });
+        }
+        const body = req.body || {};
+        const challanNo = String(body.challan_no || '').trim();
+        const amount = Number(body.amount || 0);
+        if (!challanNo || amount <= 0) {
+            const msg = 'Treasury Challan number and a positive deposit amount are required.';
+            if (isJson) return res.status(422).json({ message: msg });
+            return inertiaRedirect(req, res, '/settings/tax-compliance', { error: msg });
+        }
+
+        const compliance = getTeamTaxCompliance(team);
+        const now = new Date();
+        const defaultPeriod = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+        const entry = {
+            id: store.genId(),
+            tax_period: /^\d{4}-\d{2}$/.test(String(body.tax_period || '')) ? String(body.tax_period) : defaultPeriod,
+            challan_no: challanNo,
+            deposit_date: String(body.deposit_date || now.toISOString().slice(0, 10)).slice(0, 10),
+            bank_name: String(body.bank_name || 'A-Challan (Sonali Bank / NBR e-Challan)').trim(),
+            economic_code: String(body.economic_code || '1/1133/0010/0311 (VAT)').trim(),
+            amount: Number(amount.toFixed(2)),
+            status: body.status === 'pending' ? 'pending' : 'submitted',
+            notes: String(body.notes || '').trim(),
+            created_at: now.toISOString(),
+        };
+
+        compliance.treasury_challans = [entry, ...compliance.treasury_challans];
+        team.tax_compliance = compliance;
+        store.persist();
+
+        const summary = buildBdTaxComplianceSummary(team, body.active_period || entry.tax_period);
+        if (isJson) {
+            return res.status(201).json({
+                challan: entry,
+                compliance,
+                summary,
+                message: `Treasury Challan #${entry.challan_no} recorded.`,
+            });
+        }
+        return inertiaRedirect(req, res, '/settings/tax-compliance', {
+            success: `Treasury Challan #${entry.challan_no} recorded.`,
+        });
+    });
+
+    router.delete('/settings/tax-compliance/challans/:challan', (req, res) => {
+        const isJson = !req.headers['x-inertia'] && String(req.headers.accept || '').toLowerCase().includes('application/json');
+        const team = req.currentTeam;
+        if (!team) {
+            if (isJson) return res.status(403).json({ message: 'No active workspace.' });
+            return inertiaRedirect(req, res, '/admin', { error: 'No active workspace.' });
+        }
+        const compliance = getTeamTaxCompliance(team);
+        const targetId = Number(req.params.challan);
+        compliance.treasury_challans = compliance.treasury_challans.filter((c) => Number(c.id) !== targetId);
+        team.tax_compliance = compliance;
+        store.persist();
+
+        const summary = buildBdTaxComplianceSummary(team, req.query.period);
+        if (isJson) {
+            return res.json({ compliance, summary, message: 'Treasury Challan removed.' });
+        }
+        return inertiaRedirect(req, res, '/settings/tax-compliance', { success: 'Treasury Challan removed.' });
+    });
+
+    router.get('/settings/tax-compliance/export-mushak', (req, res) => {
+        const team = req.currentTeam;
+        if (!team) return res.status(403).send('No active workspace.');
+        const type = String(req.query.type || 'mushak_62').toLowerCase();
+        const summary = buildBdTaxComplianceSummary(team, req.query.period);
+        const compliance = getTeamTaxCompliance(team);
+        const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+
+        let rows = [];
+        let filename = `mushak-${summary.period}.csv`;
+
+        if (type === 'mushak_61') {
+            filename = `mushak-6.1-purchase-register-${summary.period}.csv`;
+            rows = [
+                ['Mushak 6.1 - Purchase Register (Bangladesh NBR)', `BIN: ${compliance.bin_number || 'N/A'}`, `Period: ${summary.period}`],
+                ['Date', 'PO / Challan No', 'Supplier Name', 'Supplier BIN/TIN', 'Taxable Value (BDT)', 'VAT Rate (%)', 'Input VAT (BDT)', 'Total (BDT)'],
+                ...summary.mushak_61_rows.map((r) => [
+                    r.date,
+                    esc(r.invoice_no),
+                    esc(r.party_name),
+                    esc(r.party_bin),
+                    r.taxable_value.toFixed(2),
+                    r.vat_rate,
+                    r.vat_amount.toFixed(2),
+                    r.total_amount.toFixed(2),
+                ]),
+            ];
+        } else if (type === 'mushak_91') {
+            filename = `mushak-9.1-vat-return-summary-${summary.period}.csv`;
+            rows = [
+                ['Mushak 9.1 - VAT Return Summary (Bangladesh NBR)', `BIN: ${compliance.bin_number || 'N/A'}`, `Period: ${summary.period}`],
+                ['Metric', 'Amount (BDT)'],
+                ['Total Taxable Sales', summary.taxable_sales.toFixed(2)],
+                ['Total Output VAT (Sales)', summary.output_vat.toFixed(2)],
+                ['Total Taxable Purchases', summary.taxable_purchases.toFixed(2)],
+                ['Total Input VAT (Purchases)', summary.input_vat.toFixed(2)],
+                ['Eligible Input VAT Rebate', summary.eligible_input_vat.toFixed(2)],
+                ['Net VAT Payable', summary.net_vat_payable.toFixed(2)],
+                ['Treasury Challan Deposited', summary.challan_paid_total.toFixed(2)],
+                ['Closing Balance Due', summary.balance_due.toFixed(2)],
+                ['Carry Forward Input Credit', summary.carry_forward_credit.toFixed(2)],
+            ];
+        } else {
+            filename = `mushak-6.2-sales-register-${summary.period}.csv`;
+            rows = [
+                ['Mushak 6.2 - Sales Register (Bangladesh NBR)', `BIN: ${compliance.bin_number || 'N/A'}`, `Period: ${summary.period}`],
+                ['Date', 'Mushak 6.3 / Invoice No', 'Customer Name', 'Customer BIN/TIN', 'Taxable Value (BDT)', 'VAT Rate (%)', 'Output VAT (BDT)', 'Total (BDT)'],
+                ...summary.mushak_62_rows.map((r) => [
+                    r.date,
+                    esc(r.invoice_no),
+                    esc(r.party_name),
+                    esc(r.party_bin),
+                    r.taxable_value.toFixed(2),
+                    r.vat_rate,
+                    r.vat_amount.toFixed(2),
+                    r.total_amount.toFixed(2),
+                ]),
+            ];
+        }
+
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+        return res.send(rows.map((r) => r.join(',')).join('\n'));
+    });
+
     function renderLetterheadPreview(req, res, kind) {
         let team = null;
         if (req.query.pt) {
@@ -1489,6 +2113,66 @@ export function createOperationsAndFinanceRouter(store, inertia) {
     router.get('/settings/company/preview-invoice-bg', (req, res) => renderLetterheadPreview(req, res, 'invoice'));
     router.get('/settings/company/preview-report-bg', (req, res) => renderLetterheadPreview(req, res, 'report'));
 
+    const formatPendingPlanRequest = (pmt, fallbackTeam = null) => {
+        if (!pmt) return null;
+        const plan = store.plans.find((p) => p.id === Number(pmt.plan_id)) || pmt.plan;
+        const team = fallbackTeam || store.teams.find((t) => t.id === Number(pmt.team_id)) || pmt.team;
+        const currentPlan =
+            store.plans.find((p) => p.id === Number(pmt.previous_plan_id || team?.subscription?.plan_id)) ||
+            team?.subscription?.plan ||
+            store.plans[0];
+        return {
+            id: pmt.id,
+            payment_id: pmt.id,
+            payment_number: pmt.payment_number || `PAY-${String(pmt.id).padStart(4, '0')}`,
+            team_id: Number(pmt.team_id),
+            previous_plan_id: Number(pmt.previous_plan_id || currentPlan?.id || 0) || null,
+            previous_plan_name: pmt.previous_plan_name || currentPlan?.name || 'Starter',
+            previous_billing_cycle: pmt.previous_billing_cycle || team?.subscription?.billing_cycle || 'monthly',
+            plan_id: plan?.id || Number(pmt.plan_id),
+            plan_name: plan?.name || pmt.plan_name || 'Plan',
+            billing_cycle: pmt.billing_cycle === 'yearly' ? 'yearly' : 'monthly',
+            amount_bdt: Number(pmt.amount_bdt ?? pmt.amount ?? 0),
+            payment_method: pmt.payment_method || 'bkash',
+            sender_number: pmt.sender_number || '',
+            trx_id: pmt.trx_id || pmt.transaction_id || '',
+            notes: pmt.notes || '',
+            status: pmt.status || 'pending',
+            requested_at: pmt.created_at || pmt.submitted_at || store.nowIso(),
+        };
+    };
+
+    const getTeamPendingPayments = (teamId) =>
+        store.subscriptionPayments
+            .filter((pmt) => Number(pmt.team_id) === Number(teamId) && pmt.status === 'pending')
+            .sort((a, b) => {
+                const aTime = Date.parse(a.created_at || a.submitted_at || 0) || 0;
+                const bTime = Date.parse(b.created_at || b.submitted_at || 0) || 0;
+                if (bTime !== aTime) return bTime - aTime;
+                return Number(b.id || 0) - Number(a.id || 0);
+            });
+
+    const syncTeamPendingRequest = (team) => {
+        if (!team) return null;
+        if (!team.subscription) {
+            const defaultPlan = store.plans[0] || null;
+            team.subscription = {
+                id: store.genId(),
+                team_id: team.id,
+                plan_id: defaultPlan?.id || 1,
+                plan: defaultPlan,
+                status: 'active',
+                billing_cycle: 'monthly',
+                starts_at: store.todayStr(),
+                ends_at: new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
+                days_remaining: 30,
+            };
+        }
+        const latestPending = getTeamPendingPayments(team.id)[0] || null;
+        team.subscription.pending_request = latestPending ? formatPendingPlanRequest(latestPending, team) : null;
+        return team.subscription.pending_request;
+    };
+
     router.get(['/settings/subscription', '/settings/subscription-portal'], (req, res) => {
         const team = req.currentTeam;
         if (!team) return res.redirect('/admin');
@@ -1516,18 +2200,29 @@ export function createOperationsAndFinanceRouter(store, inertia) {
                 modules: getPlanModulesMap(p),
             }));
 
-        const paymentsList = store.forTeam(store.subscriptionPayments, team.id).map((pmt) => {
-            const p = store.plans.find((x) => x.id === pmt.plan_id) || pmt.plan;
-            return {
-                ...pmt,
-                payment_number: pmt.payment_number || `PAY-${String(pmt.id).padStart(4, '0')}`,
-                created_at: pmt.created_at || pmt.submitted_at,
-                trx_id: pmt.trx_id || pmt.transaction_id,
-                amount_bdt: Number(pmt.amount_bdt ?? pmt.amount ?? 0),
-                billing_cycle: pmt.billing_cycle || 'monthly',
-                plan: p ? { id: p.id, name: p.name } : { id: pmt.plan_id, name: pmt.plan_name },
-            };
-        });
+        const paymentsList = store
+            .forTeam(store.subscriptionPayments, team.id)
+            .sort((a, b) => {
+                const aTime = Date.parse(a.created_at || a.submitted_at || 0) || 0;
+                const bTime = Date.parse(b.created_at || b.submitted_at || 0) || 0;
+                if (bTime !== aTime) return bTime - aTime;
+                return Number(b.id || 0) - Number(a.id || 0);
+            })
+            .map((pmt) => {
+                const p = store.plans.find((x) => x.id === Number(pmt.plan_id)) || pmt.plan;
+                return {
+                    ...pmt,
+                    payment_number: pmt.payment_number || `PAY-${String(pmt.id).padStart(4, '0')}`,
+                    created_at: pmt.created_at || pmt.submitted_at,
+                    trx_id: pmt.trx_id || pmt.transaction_id,
+                    amount_bdt: Number(pmt.amount_bdt ?? pmt.amount ?? 0),
+                    billing_cycle: pmt.billing_cycle || 'monthly',
+                    plan: p ? { id: p.id, name: p.name } : { id: pmt.plan_id, name: pmt.plan_name },
+                };
+            });
+
+        const latestPendingPayment = getTeamPendingPayments(team.id)[0] || null;
+        const pendingRequest = latestPendingPayment ? formatPendingPlanRequest(latestPendingPayment, team) : null;
 
         const teamUsersCount = store.users.filter((u) => !u.is_super_admin && (u.team_ids || []).includes(team.id)).length;
 
@@ -1535,7 +2230,8 @@ export function createOperationsAndFinanceRouter(store, inertia) {
             page_title: 'Subscription & Billing',
             usage: {
                 plan: { ...activePlan, modules: getPlanModulesMap(activePlan) },
-                subscription: { ...sub, plan: activePlan },
+                subscription: { ...sub, plan: activePlan, pending_request: pendingRequest },
+                pending_request: pendingRequest,
                 days_remaining: sub?.days_remaining ?? 30,
                 warehouses: calcUsage(store.forTeam(store.warehouses, team.id).length, activePlan?.max_warehouses),
                 products: calcUsage(store.forTeam(store.products, team.id).length, activePlan?.max_products),
@@ -1559,38 +2255,68 @@ export function createOperationsAndFinanceRouter(store, inertia) {
     router.post('/settings/subscription/pay', (req, res) => {
         const team = req.currentTeam;
         if (!team) return inertiaRedirect(req, res, '/admin', { error: 'No active workspace.' });
-        const plan = store.plans.find((p) => p.id === Number(req.body.plan_id)) || store.plans[1] || store.plans[0];
+        const plan = store.plans.find((p) => p.id === Number(req.body.plan_id));
         if (!plan) return inertiaRedirect(req, res, '/settings/subscription', { error: 'Subscription plan not found.' });
+
         const cycle = req.body.billing_cycle === 'yearly' ? 'yearly' : 'monthly';
+        const senderNumber = String(req.body.sender_number || '').trim();
+        const trx = String(req.body.trx_id || req.body.transaction_id || '').trim().toUpperCase();
+        const paymentMethod = String(req.body.payment_method || 'bkash').trim().toLowerCase();
+        const notes = String(req.body.notes || '').trim();
+
+        const validationErrors = {};
+        if (!senderNumber) {
+            validationErrors.sender_number = 'Sender mobile or account number is required.';
+        }
+        if (!trx) {
+            validationErrors.trx_id = 'Transaction ID (TrxID) is required.';
+        }
+        if (Object.keys(validationErrors).length > 0) {
+            if (req.session) req.session.errors = validationErrors;
+            return inertiaRedirect(req, res, '/settings/subscription', { error: Object.values(validationErrors)[0] });
+        }
+
         const amount =
             cycle === 'yearly'
                 ? Number(plan.annual_price_bdt ?? plan.price_yearly ?? 0)
                 : Number(plan.price_bdt ?? plan.price_monthly ?? 0);
-        const trx = String(req.body.trx_id || req.body.transaction_id || `TRX${Date.now()}`);
 
-        store.subscriptionPayments.unshift({
+        const currentSub = team.subscription || {};
+        const currentPlan =
+            store.plans.find((p) => p.id === Number(currentSub.plan_id)) || currentSub.plan || store.plans[0];
+        const nowIso = store.nowIso();
+
+        const paymentRecord = {
             id: store.genId(),
             payment_number: `PAY-${new Date().getFullYear()}-${String(store.subscriptionPayments.length + 1).padStart(3, '0')}`,
             team_id: team.id,
             team_name: team.name,
-            team,
+            previous_plan_id: currentPlan?.id || null,
+            previous_plan_name: currentPlan?.name || 'Starter',
+            previous_billing_cycle: currentSub.billing_cycle || 'monthly',
             plan_id: plan.id,
             plan_name: plan.name,
-            plan,
             billing_cycle: cycle,
             amount,
             amount_bdt: amount,
             currency: 'BDT',
-            payment_method: req.body.payment_method || 'bkash',
+            payment_method: paymentMethod,
             transaction_id: trx,
             trx_id: trx,
-            sender_number: req.body.sender_number || '',
-            notes: req.body.notes || '',
+            sender_number: senderNumber,
+            notes,
             status: 'pending',
-            submitted_at: store.nowIso(),
-            created_at: store.nowIso(),
+            submitted_at: nowIso,
+            created_at: nowIso,
+        };
+
+        store.subscriptionPayments.unshift(paymentRecord);
+        syncTeamPendingRequest(team);
+        store.persist();
+
+        return inertiaRedirect(req, res, '/settings/subscription', {
+            success: `Payment ${paymentRecord.payment_number} submitted for ${plan.name} (${cycle}). Your Plan & Cycle change request is now synced to the Super Admin Tenant Workspace for verification.`,
         });
-        return inertiaRedirect(req, res, '/settings/subscription', { success: 'Payment submitted for verification.' });
     });
 
     router.get(['/settings/team', '/teams/:team'], (req, res) => {
@@ -1870,10 +2596,11 @@ export function createOperationsAndFinanceRouter(store, inertia) {
         const statusFilter = String(req.query.status || '');
 
         const tenants = [...store.teams]
-            .sort((a, b) => (b.id > 1000 ? b.id : -b.id) - (a.id > 1000 ? a.id : -a.id))
             .map((t) => {
                 const subPlan = store.plans.find((p) => p.id === t.subscription?.plan_id) || t.subscription?.plan || store.plans[0];
                 const sub = t.subscription || {};
+                const pendingPayments = getTeamPendingPayments(t.id).map((pmt) => formatPendingPlanRequest(pmt, t));
+                const pendingPlanRequest = pendingPayments[0] || null;
                 return {
                     ...t,
                     email: t.email || t.company_email || '',
@@ -1888,6 +2615,9 @@ export function createOperationsAndFinanceRouter(store, inertia) {
                     orders_count: store.forTeam(store.salesOrders, t.id).length,
                     sales_orders_count: store.forTeam(store.salesOrders, t.id).length,
                     warehouses_count: store.forTeam(store.warehouses, t.id).length,
+                    pending_payments_count: pendingPayments.length,
+                    pending_plan_request: pendingPlanRequest,
+                    pending_payments: pendingPayments,
                     subscription_info: {
                         plan_id: subPlan?.id,
                         plan_name: subPlan?.name || 'Starter',
@@ -1896,15 +2626,31 @@ export function createOperationsAndFinanceRouter(store, inertia) {
                         days_remaining: sub.days_remaining ?? 30,
                         ends_at: sub.ends_at || '',
                         formatted_ends_at: sub.ends_at || 'N/A',
+                        pending_request: pendingPlanRequest,
                     },
                 };
             })
+            .sort((a, b) => {
+                if (Boolean(b.pending_plan_request) !== Boolean(a.pending_plan_request)) {
+                    return b.pending_plan_request ? 1 : -1;
+                }
+                return (b.id > 1000 ? b.id : -b.id) - (a.id > 1000 ? a.id : -a.id);
+            })
             .filter((t) => {
-                if (search && !t.name.toLowerCase().includes(search) && !(t.owner?.email || '').toLowerCase().includes(search)) {
+                if (
+                    search &&
+                    !t.name.toLowerCase().includes(search) &&
+                    !(t.owner?.email || '').toLowerCase().includes(search) &&
+                    !(t.pending_plan_request?.trx_id || '').toLowerCase().includes(search)
+                ) {
                     return false;
                 }
                 if (planFilter && String(t.subscription_info.plan_id) !== planFilter) return false;
-                if (statusFilter && t.status !== statusFilter) return false;
+                if (statusFilter === 'pending_request') {
+                    if (!t.pending_plan_request) return false;
+                } else if (statusFilter && t.status !== statusFilter) {
+                    return false;
+                }
                 return true;
             });
 
@@ -2097,17 +2843,28 @@ export function createOperationsAndFinanceRouter(store, inertia) {
         if (t && plan) {
             const extraDays = Number(req.body.extension_days || 0);
             const currentDays = Number(t.subscription?.days_remaining ?? 30);
-            const daysRemaining = extraDays > 0 ? currentDays + extraDays : currentDays;
-            const endsAt = req.body.custom_ends_at || t.subscription?.ends_at || new Date(Date.now() + daysRemaining * 86400000).toISOString().slice(0, 10);
+            let daysRemaining = extraDays > 0 ? currentDays + extraDays : currentDays;
+            let endsAt =
+                req.body.custom_ends_at ||
+                (extraDays > 0
+                    ? new Date(Date.now() + daysRemaining * 86400000).toISOString().slice(0, 10)
+                    : t.subscription?.ends_at || new Date(Date.now() + daysRemaining * 86400000).toISOString().slice(0, 10));
+            if (req.body.custom_ends_at && extraDays <= 0) {
+                const targetMs = Date.parse(String(req.body.custom_ends_at));
+                if (Number.isFinite(targetMs)) {
+                    daysRemaining = Math.max(0, Math.ceil((targetMs - Date.now()) / 86400000));
+                }
+            }
             t.subscription = {
                 ...(t.subscription || { id: store.genId(), team_id: t.id }),
                 plan_id: plan.id,
                 plan,
                 status: String(req.body.status || 'active'),
-                billing_cycle: String(req.body.billing_cycle || 'monthly'),
+                billing_cycle: req.body.billing_cycle === 'yearly' ? 'yearly' : 'monthly',
                 ends_at: endsAt,
                 days_remaining: daysRemaining,
             };
+            syncTeamPendingRequest(t);
             store.persist();
         }
         return inertiaRedirect(req, res, '/admin', { success: 'Tenant subscription updated.' });
@@ -2261,27 +3018,48 @@ export function createOperationsAndFinanceRouter(store, inertia) {
     });
 
     router.get('/admin/payments', (req, res) => {
-        const statusFilter = String(req.query.status || '');
+        const statusFilter = String(req.query.status || 'pending').trim().toLowerCase();
         const search = String(req.query.search || '').trim().toLowerCase();
-        const payments = store.subscriptionPayments
+        const payments = [...store.subscriptionPayments]
+            .sort((a, b) => {
+                const aTime = Date.parse(a.created_at || a.submitted_at || 0) || 0;
+                const bTime = Date.parse(b.created_at || b.submitted_at || 0) || 0;
+                if (bTime !== aTime) return bTime - aTime;
+                return Number(b.id || 0) - Number(a.id || 0);
+            })
             .map((pmt) => {
-                const t = store.teams.find((x) => x.id === pmt.team_id) || pmt.team;
-                const p = store.plans.find((x) => x.id === pmt.plan_id) || pmt.plan;
+                const t = store.teams.find((x) => x.id === Number(pmt.team_id)) || pmt.team;
+                const p = store.plans.find((x) => x.id === Number(pmt.plan_id)) || pmt.plan;
+                const prevPlan = store.plans.find((x) => x.id === Number(pmt.previous_plan_id));
+                const amountVal = Number(pmt.amount_bdt ?? pmt.amount ?? 0);
                 return {
                     ...pmt,
                     payment_number: pmt.payment_number || `PAY-${String(pmt.id).padStart(4, '0')}`,
                     created_at: pmt.created_at || pmt.submitted_at,
-                    trx_id: pmt.trx_id || pmt.transaction_id,
-                    amount_bdt: Number(pmt.amount_bdt ?? pmt.amount ?? 0),
-                    billing_cycle: pmt.billing_cycle || 'monthly',
-                    team: t ? { id: t.id, name: t.name } : { id: pmt.team_id, name: pmt.team_name },
-                    plan: p ? { id: p.id, name: p.name } : { id: pmt.plan_id, name: pmt.plan_name },
+                    trx_id: pmt.trx_id || pmt.transaction_id || '',
+                    amount: amountVal,
+                    amount_bdt: amountVal,
+                    billing_cycle: pmt.billing_cycle === 'yearly' ? 'yearly' : 'monthly',
+                    previous_plan_name: pmt.previous_plan_name || prevPlan?.name || null,
+                    previous_billing_cycle: pmt.previous_billing_cycle || null,
+                    team: t ? { id: t.id, name: t.name } : { id: pmt.team_id, name: pmt.team_name || 'Unknown Workspace' },
+                    plan: p ? { id: p.id, name: p.name } : { id: pmt.plan_id, name: pmt.plan_name || 'Unknown Plan' },
                 };
             })
             .filter((pmt) => {
-                if (statusFilter && pmt.status !== statusFilter) return false;
-                if (search && !(pmt.team?.name || '').toLowerCase().includes(search) && !(pmt.trx_id || '').toLowerCase().includes(search)) {
-                    return false;
+                if (statusFilter && statusFilter !== 'all' && pmt.status !== statusFilter) return false;
+                if (search) {
+                    const haystack = [
+                        pmt.team?.name,
+                        pmt.trx_id,
+                        pmt.payment_number,
+                        pmt.sender_number,
+                        pmt.plan?.name,
+                    ]
+                        .filter(Boolean)
+                        .join(' ')
+                        .toLowerCase();
+                    if (!haystack.includes(search)) return false;
                 }
                 return true;
             });
@@ -2292,43 +3070,82 @@ export function createOperationsAndFinanceRouter(store, inertia) {
             metrics: {
                 pending: store.subscriptionPayments.filter((p) => p.status === 'pending').length,
                 approved_this_month: store.subscriptionPayments.filter((p) => p.status === 'approved').length,
-                revenue_this_month_bdt: store.subscriptionPayments.filter((p) => p.status === 'approved').reduce((s, p) => s + Number(p.amount_bdt ?? p.amount ?? 0), 0),
+                revenue_this_month_bdt: store.subscriptionPayments
+                    .filter((p) => p.status === 'approved')
+                    .reduce((s, p) => s + Number(p.amount_bdt ?? p.amount ?? 0), 0),
             },
             filters: { status: statusFilter || 'pending', search: req.query.search || '' },
         });
     });
 
     router.post('/admin/payments/:payment/approve', (req, res) => {
+        const redirectTarget = req.body.redirect_to === '/admin' ? '/admin' : '/admin/payments';
         const pmt = store.subscriptionPayments.find((x) => x.id === Number(req.params.payment));
-        if (pmt) {
-            pmt.status = 'approved';
-            const team = store.teams.find((t) => t.id === pmt.team_id);
-            const plan = store.plans.find((pl) => pl.id === pmt.plan_id);
-            if (team && plan) {
-                const days = pmt.billing_cycle === 'yearly' ? 365 : 30;
-                team.subscription = {
-                    ...(team.subscription || { id: store.genId(), team_id: team.id }),
-                    plan_id: plan.id,
-                    plan,
-                    status: 'active',
-                    billing_cycle: pmt.billing_cycle || 'monthly',
-                    ends_at: new Date(Date.now() + days * 86400000).toISOString().slice(0, 10),
-                    days_remaining: days,
-                };
-            }
-            store.persist();
+        if (!pmt) {
+            return inertiaRedirect(req, res, redirectTarget, { error: 'Payment record not found.' });
         }
-        return inertiaRedirect(req, res, '/admin/payments', { success: 'Payment approved and tenant plan activated.' });
+        if (pmt.status === 'approved') {
+            return inertiaRedirect(req, res, redirectTarget, { success: 'Payment was already approved.' });
+        }
+
+        pmt.status = 'approved';
+        pmt.reviewed_at = store.nowIso();
+        pmt.reviewer = req.currentUser ? { id: req.currentUser.id, name: req.currentUser.name } : null;
+
+        const team = store.teams.find((t) => t.id === Number(pmt.team_id));
+        const plan = store.plans.find((pl) => pl.id === Number(pmt.plan_id));
+        const cycle = pmt.billing_cycle === 'yearly' ? 'yearly' : 'monthly';
+
+        if (team && plan) {
+            const days = cycle === 'yearly' ? 365 : 30;
+            team.subscription = {
+                ...(team.subscription || { id: store.genId(), team_id: team.id }),
+                plan_id: plan.id,
+                plan,
+                status: 'active',
+                billing_cycle: cycle,
+                starts_at: store.todayStr(),
+                ends_at: new Date(Date.now() + days * 86400000).toISOString().slice(0, 10),
+                days_remaining: days,
+                pending_request: null,
+            };
+            if (team.status !== 'suspended') {
+                team.status = 'active';
+            }
+            syncTeamPendingRequest(team);
+        }
+
+        store.persist();
+        return inertiaRedirect(req, res, redirectTarget, {
+            success: team && plan
+                ? `Payment ${pmt.payment_number || ''} approved — ${team.name} updated to ${plan.name} (${cycle}).`
+                : 'Payment approved and tenant plan activated.',
+        });
     });
 
     router.post('/admin/payments/:payment/reject', (req, res) => {
+        const redirectTarget = req.body.redirect_to === '/admin' ? '/admin' : '/admin/payments';
         const p = store.subscriptionPayments.find((x) => x.id === Number(req.params.payment));
-        if (p) {
-            p.status = 'rejected';
-            if (req.body.rejection_reason) p.rejection_reason = String(req.body.rejection_reason);
-            store.persist();
+        if (!p) {
+            return inertiaRedirect(req, res, redirectTarget, { error: 'Payment record not found.' });
         }
-        return inertiaRedirect(req, res, '/admin/payments', { success: 'Payment rejected.' });
+
+        p.status = 'rejected';
+        p.reviewed_at = store.nowIso();
+        p.reviewer = req.currentUser ? { id: req.currentUser.id, name: req.currentUser.name } : null;
+        if (req.body.rejection_reason) {
+            p.rejection_reason = String(req.body.rejection_reason).trim();
+        }
+
+        const team = store.teams.find((t) => t.id === Number(p.team_id));
+        if (team) {
+            syncTeamPendingRequest(team);
+        }
+
+        store.persist();
+        return inertiaRedirect(req, res, redirectTarget, {
+            success: `Payment ${p.payment_number || ''} rejected.`,
+        });
     });
 
     router.get('/admin/site-settings', (req, res) => {

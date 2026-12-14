@@ -435,7 +435,7 @@ function executeDeleteChallan() {
                                 <thead class="bg-slate-50 border-b border-slate-200 text-slate-500 font-bold uppercase text-[10px]">
                                     <tr>
                                         <th class="py-2.5 px-4">#</th>
-                                        <th class="py-2.5 px-4">Product Item</th>
+                                        <th class="py-2.5 px-4">Item / Size SL / Style</th>
                                         <th class="py-2.5 px-3">SKU / Code</th>
                                         <th class="py-2.5 px-4 text-right">Dispatch Quantity</th>
                                     </tr>
@@ -444,8 +444,10 @@ function executeDeleteChallan() {
                                     <tr v-for="(it, idx) in viewingChallan.items" :key="it.id || idx" class="hover:bg-slate-50/50">
                                         <td class="py-2.5 px-4 text-slate-400 font-mono text-[11px]">{{ idx + 1 }}</td>
                                         <td class="py-2.5 px-4">
-                                            <div class="font-bold text-slate-900">{{ it.product?.name || 'Product Item' }}</div>
-                                            <div v-if="it.packaging_description" class="text-[10px] text-slate-500 mt-0.5">{{ it.packaging_description }}</div>
+                                            <div class="font-bold text-slate-900">
+                                                {{ it.product?.name || it.product_name || 'Product Item' }}<span v-if="it.size_style || it.product?.size_style" class="text-slate-500 font-normal"> / {{ it.size_style || it.product?.size_style }}</span>
+                                            </div>
+                                            <div v-if="it.packaging_description" class="text-[10px] text-slate-400 mt-0.5">{{ it.packaging_description }}</div>
                                         </td>
                                         <td class="py-2.5 px-3 font-mono text-slate-600">
                                             {{ it.product?.sku || it.product?.code || '-' }}

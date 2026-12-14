@@ -38,6 +38,7 @@ const config = computed(() => {
             };
         case 'on_hold':
         case 'paused':
+        case 'pending_approval':
         case 'partially_paid':
         case 'partially_received':
         case 'ordered':

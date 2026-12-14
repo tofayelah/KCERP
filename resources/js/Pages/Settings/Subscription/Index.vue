@@ -1,11 +1,14 @@
 <script setup>
-import { ref, computed } from 'vue';
-import { Head, useForm, usePage } from '@inertiajs/vue3';
+import { ref, computed, onMounted, onUnmounted } from 'vue';
+import { Head, router, useForm, usePage } from '@inertiajs/vue3';
 import AppLayout from '@/Layouts/AppLayout.vue';
 import Modal from '@/Components/Modal.vue';
 import CurrencyDisplay from '@/Components/CurrencyDisplay.vue';
 import Pagination from '@/Components/Pagination.vue';
 import { formatDate } from '@/Utils/date';
+import { useCloudSync } from '@/Utils/cloudSync';
+
+const { scheduleCloudSync } = useCloudSync();
 
 const FALLBACK_MODULES = [
     { key: 'pos', label: 'POS' },
@@ -85,12 +88,55 @@ function openPayModal(plan) {
 function submitPayment() {
     payForm.post(route('subscription.pay'), {
         preserveScroll: true,
-        onSuccess: () => {
+        onSuccess: (resPage) => {
             isPayModalOpen.value = false;
             payForm.reset();
+            scheduleCloudSync(resPage?.props?.cloud_sync, { immediate: true, forcePush: true });
         },
     });
 }
+
+let refreshTimer = null;
+let isRefreshingSub = false;
+
+function refreshSubscriptionState() {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (isRefreshingSub || isPayModalOpen.value) return;
+    isRefreshingSub = true;
+    router.reload({
+        only: ['usage', 'payments', 'auth', 'cloud_sync'],
+        preserveScroll: true,
+        preserveState: true,
+        onFinish: () => {
+            isRefreshingSub = false;
+        },
+    });
+}
+
+function handleVisibilityChange() {
+    if (typeof document !== 'undefined' && !document.hidden) {
+        refreshSubscriptionState();
+    }
+}
+
+onMounted(() => {
+    window.addEventListener('focus', refreshSubscriptionState);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    refreshTimer = window.setInterval(() => {
+        if (props.usage?.pending_request) {
+            refreshSubscriptionState();
+        }
+    }, 15000);
+});
+
+onUnmounted(() => {
+    window.removeEventListener('focus', refreshSubscriptionState);
+    document.removeEventListener('visibilitychange', handleVisibilityChange);
+    if (refreshTimer) {
+        clearInterval(refreshTimer);
+        refreshTimer = null;
+    }
+});
 
 function getAmount() {
     if (!selectedPlan.value) return 0;
@@ -274,6 +320,34 @@ function paymentStatusBadge(status) {
                                 </svg>
                             </div>
                         </div>
+                    </div>
+
+                    <!-- Active Pending Plan & Cycle Change Request Banner -->
+                    <div
+                        v-if="usage.pending_request"
+                        class="mt-5 p-4 rounded-2xl bg-amber-500/15 border border-amber-400/35 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                        <div class="space-y-1">
+                            <div class="flex flex-wrap items-center gap-2">
+                                <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase tracking-wider bg-amber-400/20 text-amber-200 border border-amber-400/40">
+                                    <span class="w-1.5 h-1.5 rounded-full bg-amber-300 animate-pulse"></span>
+                                    Plan &amp; Cycle Change Request Pending
+                                </span>
+                                <span class="text-[11px] font-mono text-amber-100/90">
+                                    {{ usage.pending_request.payment_number }}
+                                </span>
+                            </div>
+                            <p class="text-xs text-slate-100">
+                                Requested switch to
+                                <strong class="text-white">{{ usage.pending_request.plan_name }} ({{ usage.pending_request.billing_cycle === 'yearly' ? 'Yearly' : 'Monthly' }})</strong>
+                                — ৳{{ Math.round(usage.pending_request.amount_bdt || 0).toLocaleString() }}
+                                via <span class="uppercase font-bold">{{ usage.pending_request.payment_method }}</span>
+                                (TrxID: <strong class="font-mono text-amber-200">{{ usage.pending_request.trx_id }}</strong>).
+                            </p>
+                        </div>
+                        <span class="text-[11px] font-semibold text-amber-200/90 shrink-0">
+                            Synced with Super Admin &bull; Auto-updates on approval
+                        </span>
                     </div>
                 </div>
             </div>

@@ -435,7 +435,7 @@ function executeDeleteQuotation() {
                         <table class="w-full text-left text-xs min-w-[450px]">
                             <thead class="bg-slate-50 border-b border-slate-200 text-slate-500 font-bold uppercase text-[10px]">
                                 <tr>
-                                    <th class="py-2.5 px-4">Item & SKU</th>
+                                    <th class="py-2.5 px-4">Item / Size SL / Style</th>
                                     <th class="py-2.5 px-3 text-center">Qty</th>
                                     <th class="py-2.5 px-3 text-right">Unit Price</th>
                                     <th class="py-2.5 px-4 text-right">Line Total</th>
@@ -444,7 +444,9 @@ function executeDeleteQuotation() {
                             <tbody class="divide-y divide-slate-100">
                                 <tr v-for="it in viewingQuotation.items" :key="it.id" class="hover:bg-slate-50/50">
                                     <td class="py-2.5 px-4">
-                                        <div class="font-bold text-slate-900">{{ it.product?.name || 'Product Item' }}</div>
+                                        <div class="font-bold text-slate-900">
+                                            {{ it.product?.name || 'Product Item' }}<span v-if="it.product?.size_style" class="text-slate-500 font-normal"> / {{ it.product.size_style }}</span>
+                                        </div>
                                         <div v-if="it.product?.sku" class="text-[10px] font-mono text-slate-400">SKU: {{ it.product.sku }}</div>
                                     </td>
                                     <td class="py-2.5 px-3 text-center font-mono font-semibold text-slate-700">

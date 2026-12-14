@@ -170,9 +170,13 @@ export function createAuthAndPublicRouter(store, inertia) {
             store.sessions.delete(req.sessionId);
         }
         const sid = `sid_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-        store.sessions.set(sid, { userId: user.id, impersonatedTeamId: null });
+        store.sessions.set(sid, { userId: user.id, impersonatedTeamId: null, isAutoSession: false });
+        if (!user.is_super_admin) {
+            store.siteSettings.last_active_user_id = user.id;
+        }
         const cookieOpts = req.cookieOptions || { httpOnly: true, path: '/', sameSite: 'lax' };
-        res.clearCookie('logged_out', cookieOpts);
+        const { maxAge: _omitMaxAge, ...clearOpts } = cookieOpts;
+        res.clearCookie('logged_out', clearOpts);
         res.cookie('inomanage_sid', sid, cookieOpts);
         store.persist();
     }
@@ -443,7 +447,8 @@ document.querySelectorAll('[data-pw-toggle]').forEach(function(btn) {
         }
         store.persist();
         const cookieOpts = req.cookieOptions || { httpOnly: true, path: '/', sameSite: 'lax' };
-        res.clearCookie('inomanage_sid', cookieOpts);
+        const { maxAge: _omitMaxAge, ...clearOpts } = cookieOpts;
+        res.clearCookie('inomanage_sid', clearOpts);
         res.cookie('logged_out', '1', cookieOpts);
         if (req.headers['x-inertia']) {
             res.setHeader('X-Inertia-Location', '/login');

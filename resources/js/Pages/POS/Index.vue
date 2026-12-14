@@ -199,6 +199,7 @@ const filteredProducts = computed(() => {
         const q = searchQuery.value.trim().toLowerCase();
         list = list.filter(p =>
             p.name.toLowerCase().includes(q) ||
+            (p.size_style && p.size_style.toLowerCase().includes(q)) ||
             (p.sku && p.sku.toLowerCase().includes(q)) ||
             (p.barcode && p.barcode.toLowerCase().includes(q))
         );
@@ -274,11 +275,14 @@ function addToCart(p, variant = null) {
             product_id: p.id,
             product_variant_id: variant ? variant.id : null,
             name: p.name,
+            size_style: p.size_style || '',
             variant_name: variant ? variant.name : null,
             attributes: variant ? variant.attributes : null,
             sku: variant ? variant.sku : p.sku,
             unit_price: price,
             cost_price: p.cost_price,
+            tax_rate: Number(p.tax_rate || 0),
+            tax_type: p.tax_type || 'exclusive',
             quantity: 1,
             warranty_days: p.warranty_days || 0,
             stock: availableStock,
@@ -430,14 +434,47 @@ const discountAmount = computed(() => {
     return Math.min(sub, val);
 });
 
+const productVatBreakdown = computed(() => {
+    const sub = subtotal.value;
+    const discRatio = sub > 0 ? Math.max(0, sub - discountAmount.value) / sub : 1;
+    let totalVat = 0;
+    let exclusiveVat = 0;
+    for (const it of cart.value) {
+        const rate = Math.max(0, Number(it.tax_rate || 0));
+        const tType = String(it.tax_type || 'exclusive').toLowerCase();
+        if (rate <= 0 || tType === 'exempt') continue;
+        const lineNet = Math.max(0, Number(it.quantity || 0) * Number(it.unit_price || 0) * discRatio);
+        if (tType === 'inclusive') {
+            totalVat += (lineNet * rate) / (100 + rate);
+        } else {
+            const v = (lineNet * rate) / 100;
+            totalVat += v;
+            exclusiveVat += v;
+        }
+    }
+    return {
+        totalVat: Number(totalVat.toFixed(2)),
+        exclusiveVat: Number(exclusiveVat.toFixed(2)),
+    };
+});
+
 const taxAmount = computed(() => {
-    const afterDiscount = Math.max(0, subtotal.value - discountAmount.value);
     const pct = parseFloat(taxPercent.value) || 0;
-    return (afterDiscount * pct) / 100;
+    if (pct > 0) {
+        const afterDiscount = Math.max(0, subtotal.value - discountAmount.value);
+        return Number(((afterDiscount * pct) / 100).toFixed(2));
+    }
+    return productVatBreakdown.value.totalVat;
+});
+
+const exclusiveTaxToAdd = computed(() => {
+    const pct = parseFloat(taxPercent.value) || 0;
+    if (pct > 0) return taxAmount.value;
+    return productVatBreakdown.value.exclusiveVat;
 });
 
 const preLoyaltyTotal = computed(() => {
-    return Math.max(0, subtotal.value - discountAmount.value + taxAmount.value + (parseFloat(shippingCost.value) || 0));
+    return Math.max(0, subtotal.value - discountAmount.value + exclusiveTaxToAdd.value + (parseFloat(shippingCost.value) || 0));
 });
 
 const selectedCustomerPoints = computed(() => {
@@ -654,6 +691,8 @@ function completeSale() {
             product_variant_id: it.product_variant_id,
             quantity: it.quantity,
             unit_price: it.unit_price,
+            tax_rate: Number(it.tax_rate || 0),
+            tax_type: it.tax_type || 'exclusive',
             warranty_days: it.warranty_days,
         })),
         subtotal: subtotal.value,
@@ -970,7 +1009,7 @@ onUnmounted(() => {
                                 ref="searchInput"
                                 v-model="searchQuery"
                                 type="text"
-                                placeholder="Search products, SKU or barcode..."
+                                placeholder="Search items, Size SL / Style, SKU or barcode..."
                                 class="w-full bg-slate-50 border border-slate-200 focus:border-indigo-500 rounded-xl pl-9 pr-8 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:ring-1 focus:ring-indigo-500 font-medium"
                             />
                             <div class="absolute inset-y-0 left-0 pl-2.5 flex items-center pointer-events-none text-slate-400">
@@ -1078,9 +1117,9 @@ onUnmounted(() => {
                                     <span v-if="p.brand_name" class="text-indigo-600 truncate ml-1">{{ p.brand_name }}</span>
                                 </div>
 
-                                <!-- Product Title -->
-                                <h4 class="text-xs font-bold text-slate-900 group-hover:text-indigo-600 line-clamp-2 leading-tight transition-colors min-h-[2rem]">
-                                    {{ p.name }}
+                                <!-- Product Title & Size SL / Style -->
+                                <h4 class="text-xs font-bold text-slate-900 group-hover:text-indigo-600 line-clamp-2 leading-tight transition-colors">
+                                    {{ p.name }}<span v-if="p.size_style" class="text-slate-500 font-normal"> / {{ p.size_style }}</span>
                                 </h4>
 
                                 <!-- SKU & Warranty info -->
@@ -1338,7 +1377,9 @@ onUnmounted(() => {
                         ]"
                     >
                         <div class="flex-1 min-w-0">
-                            <div class="font-bold text-slate-900 truncate">{{ item.name }}</div>
+                            <div class="font-bold text-slate-900 truncate">
+                                {{ item.name }}<span v-if="item.size_style" class="text-slate-500 font-normal"> / {{ item.size_style }}</span>
+                            </div>
                             <div v-if="item.variant_name" class="text-[10px] text-violet-600 font-semibold truncate">
                                 {{ item.variant_name }}
                             </div>
@@ -1465,8 +1506,8 @@ onUnmounted(() => {
                             <span>-<CurrencyDisplay :amount="loyaltyDiscountAmount" /></span>
                         </div>
                         <div v-if="taxAmount > 0" class="flex justify-between">
-                            <span>Tax:</span>
-                            <span>+<CurrencyDisplay :amount="taxAmount" /></span>
+                            <span>VAT / Tax{{ (parseFloat(taxPercent) || 0) === 0 ? ' (Product Auto)' : '' }}:</span>
+                            <span>{{ exclusiveTaxToAdd > 0 ? '+' : 'Incl. ' }}<CurrencyDisplay :amount="taxAmount" /></span>
                         </div>
                         <div v-if="roundingDiff !== 0" class="flex justify-between text-[10px] text-slate-400">
                             <span>Rounding adjustment:</span>

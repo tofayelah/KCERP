@@ -215,7 +215,7 @@ export function checkRoleAccess({ roleKey, method, path: reqPath }) {
         }
 
         // Restricted from Products & Warehouses CRUD (mutations + create/edit pages)
-        const catalogAndWarehousePrefixes = ['/products', '/categories', '/brands', '/units', '/warehouses'];
+        const catalogAndWarehousePrefixes = ['/products', '/categories', '/brands', '/product-groups', '/units', '/warehouses'];
         if (matchesPrefix(pathname, catalogAndWarehousePrefixes)) {
             if (isMutation || pathname.endsWith('/create') || pathname.endsWith('/edit')) {
                 return {
@@ -225,8 +225,8 @@ export function checkRoleAccess({ roleKey, method, path: reqPath }) {
             }
         }
 
-        // Restricted from Company Settings, Billing, Loyalty Rules, Cloud Sync & Team Management mutations
-        if (isMutation && matchesPrefix(pathname, ['/settings/company', '/settings/subscription', '/settings/team/members', '/crm/loyalty-settings', '/api/cloud-sync'])) {
+        // Restricted from Company Settings, Tax Compliance, Billing, Loyalty Rules, Cloud Sync & Team Management mutations
+        if (isMutation && matchesPrefix(pathname, ['/settings/company', '/settings/tax-compliance', '/settings/subscription', '/settings/team/members', '/crm/loyalty-settings', '/api/cloud-sync'])) {
             return {
                 allowed: false,
                 reason: 'Staff / Operations role is restricted from workspace settings and loyalty rule changes.',

@@ -73,6 +73,12 @@ export function createInertiaHelpers(store, { isProd, distDir, vite }) {
             req.session.errors = {};
         }
 
+        const pendingPurchaseApprovals = currentTeam
+            ? store
+                  .forTeam(store.purchaseOrders, currentTeam.id)
+                  .filter((o) => String(o.status || '').toLowerCase() === 'pending_approval').length
+            : 0;
+
         return {
             auth: {
                 user: authUser,
@@ -87,6 +93,7 @@ export function createInertiaHelpers(store, { isProd, distDir, vite }) {
                           company_email: currentTeam.company_email,
                           company_address: currentTeam.company_address,
                           logo_path: currentTeam.logo_path,
+                          tax_compliance_rule: store.getTeamTaxRule(currentTeam.id),
                       }
                     : null,
                 plan: livePlan
@@ -121,6 +128,7 @@ export function createInertiaHelpers(store, { isProd, distDir, vite }) {
             errors,
             site: store.siteSettings,
             cloud_sync: store.getSyncMeta(),
+            pending_purchase_approvals: pendingPurchaseApprovals,
             subscription_notice: null,
             subscription_login_alert: false,
             ziggy: getZiggyConfig(req),
@@ -140,6 +148,7 @@ export function createInertiaHelpers(store, { isProd, distDir, vite }) {
                 flash: mergedProps.flash,
                 errors: mergedProps.errors,
                 cloud_sync: mergedProps.cloud_sync,
+                pending_purchase_approvals: mergedProps.pending_purchase_approvals,
                 ziggy: mergedProps.ziggy,
             };
             for (const k of keys) {

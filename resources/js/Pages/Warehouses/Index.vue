@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed } from 'vue';
+import { ref, computed, watch } from 'vue';
 import { Head, router, useForm } from '@inertiajs/vue3';
 import axios from 'axios';
 import AppLayout from '@/Layouts/AppLayout.vue';
@@ -11,6 +11,10 @@ import ConfirmationModal from '@/Components/ConfirmationModal.vue';
 
 const props = defineProps({
     warehouses: Object,
+    existingCodes: {
+        type: Array,
+        default: () => [],
+    },
     metrics: Object,
     filters: Object,
 });
@@ -43,8 +47,60 @@ function handleSearch() {
     });
 }
 
+const isCodeManuallyEdited = ref(false);
+
+function generateBranchCode(name, type = 'outlet', excludeId = null) {
+    const trimmed = String(name || '').trim();
+    if (!trimmed) return '';
+    const letterMatch = trimmed.match(/[A-Za-z]/);
+    const prefix = letterMatch ? letterMatch[0].toUpperCase() : (type === 'warehouse' ? 'G' : 'B');
+
+    const sourceList = props.existingCodes?.length
+        ? props.existingCodes
+        : (props.warehouses?.data || []).map((w) => ({ id: w.id, code: w.code }));
+
+    const usedCodes = new Set(
+        sourceList
+            .filter((item) => excludeId === null || Number(item.id) !== Number(excludeId))
+            .map((item) => String(item.code || '').trim().toUpperCase())
+            .filter(Boolean)
+    );
+
+    let seq = 1;
+    while (seq < 1000) {
+        const numStr = String(seq).padStart(2, '0');
+        const hyphenCode = `${prefix}-${numStr}`;
+        const compactCode = `${prefix}${numStr}`;
+        if (!usedCodes.has(hyphenCode) && !usedCodes.has(compactCode)) {
+            return hyphenCode;
+        }
+        seq += 1;
+    }
+    return `${prefix}-01`;
+}
+
+watch(
+    () => [form.name, form.type],
+    ([newName, newType]) => {
+        if (!isFormModalOpen.value || isCodeManuallyEdited.value) return;
+        form.code = generateBranchCode(newName, newType, editingWarehouse.value?.id ?? null);
+    }
+);
+
+function handleCodeInput(event) {
+    const val = String(event.target.value || '').toUpperCase();
+    form.code = val;
+    isCodeManuallyEdited.value = val.trim().length > 0;
+}
+
+function regenerateBranchCode() {
+    isCodeManuallyEdited.value = false;
+    form.code = generateBranchCode(form.name, form.type, editingWarehouse.value?.id ?? null);
+}
+
 function openCreateModal() {
     editingWarehouse.value = null;
+    isCodeManuallyEdited.value = false;
     form.reset();
     form.clearErrors();
     form.type = 'outlet';
@@ -55,6 +111,7 @@ function openCreateModal() {
 
 function openEditModal(wh) {
     editingWarehouse.value = wh;
+    isCodeManuallyEdited.value = true;
     form.clearErrors();
     form.name = wh.name;
     form.type = wh.type || 'outlet';
@@ -410,17 +467,34 @@ async function inspectStock(wh) {
                             <input 
                                 type="text" 
                                 v-model="form.name" 
-                                :placeholder="form.type === 'warehouse' ? 'e.g. Central Godown' : 'e.g. Gulshan Outlet'"
+                                :placeholder="form.type === 'warehouse' ? 'e.g. Central Godown' : 'e.g. Khilgaon / Dhanmondi'"
                                 class="w-full px-3 py-2 rounded-xl text-xs border border-slate-200 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 placeholder:text-slate-400 placeholder:text-xs"
                             />
                             <p v-if="form.errors.name" class="text-[11px] text-rose-600 mt-1">{{ form.errors.name }}</p>
                         </div>
                         <div>
-                            <label class="block text-xs font-semibold text-slate-700 mb-1">Branch Code *</label>
+                            <div class="flex items-center justify-between mb-1">
+                                <label class="block text-xs font-semibold text-slate-700">Branch Code *</label>
+                                <span
+                                    v-if="!isCodeManuallyEdited && form.code"
+                                    class="text-[10px] font-semibold text-emerald-600"
+                                >
+                                    Auto-generated
+                                </span>
+                                <button
+                                    v-else-if="form.name.trim()"
+                                    type="button"
+                                    @click="regenerateBranchCode"
+                                    class="text-[10px] font-semibold text-indigo-600 hover:text-indigo-800 transition-colors"
+                                >
+                                    Auto-generate
+                                </button>
+                            </div>
                             <input 
                                 type="text" 
-                                v-model="form.code" 
-                                :placeholder="form.type === 'warehouse' ? 'e.g. GDW-01' : 'e.g. OUT-01'"
+                                :value="form.code"
+                                @input="handleCodeInput"
+                                placeholder="Auto (e.g. K-01, D-01)"
                                 class="w-full px-3 py-2 rounded-xl text-xs border border-slate-200 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 uppercase font-mono placeholder:text-slate-400 placeholder:text-xs"
                             />
                             <p v-if="form.errors.code" class="text-[11px] text-rose-600 mt-1">{{ form.errors.code }}</p>
@@ -526,7 +600,7 @@ async function inspectStock(wh) {
                     <table class="w-full text-left text-xs">
                         <thead>
                             <tr class="border-b border-slate-200 text-slate-400 uppercase text-[10px] font-bold sticky top-0 bg-white">
-                                <th class="py-2.5">Product & SKU</th>
+                                <th class="py-2.5">Item / Size SL / Style</th>
                                 <th class="py-2.5 text-center">On Hand</th>
                                 <th class="py-2.5 text-center">Reserved</th>
                                 <th class="py-2.5 text-center">Available</th>
@@ -536,7 +610,9 @@ async function inspectStock(wh) {
                         <tbody class="divide-y divide-slate-100">
                             <tr v-for="item in inspectedStocks" :key="item.id" class="hover:bg-slate-50">
                                 <td class="py-2.5">
-                                    <div class="font-bold text-slate-800">{{ item.product_name }}</div>
+                                    <div class="font-bold text-slate-800">
+                                        {{ item.product_name }}<span v-if="item.size_style" class="text-slate-500 font-normal"> / {{ item.size_style }}</span>
+                                    </div>
                                     <div class="text-[10px] text-slate-400 font-mono">{{ item.sku }}</div>
                                 </td>
                                 <td class="py-2.5 text-center font-bold font-mono text-slate-800">

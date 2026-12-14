@@ -10,8 +10,8 @@ export const PLAN_MODULES = [
     {
         key: 'inventory',
         label: 'Inventory',
-        description: 'Multi-warehouse stock levels, adjustments, transfers, products, categories & brands',
-        prefixes: ['/inventory', '/products', '/categories', '/brands', '/warehouses'],
+        description: 'Multi-warehouse stock levels, adjustments, transfers, products, categories, brands, groups & units',
+        prefixes: ['/inventory', '/products', '/barcodes', '/categories', '/brands', '/product-groups', '/units', '/warehouses'],
     },
     {
         key: 'sales_quotations',

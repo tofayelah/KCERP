@@ -33,6 +33,7 @@ export const ziggyRoutes = {
 
     // Products
     'products.index': { uri: 'products', methods: ['GET', 'HEAD'] },
+    'products.item-information': { uri: 'products/item-information', methods: ['GET', 'HEAD'] },
     'products.create': { uri: 'products/create', methods: ['GET', 'HEAD'] },
     'products.store': { uri: 'products', methods: ['POST'] },
     'products.export': { uri: 'products/export', methods: ['GET', 'HEAD'] },
@@ -43,12 +44,15 @@ export const ziggyRoutes = {
     'products.brands.store': { uri: 'products/brands', methods: ['POST'] },
     'products.brands.update': { uri: 'products/brands/{brand}', methods: ['PUT'], parameters: ['brand'] },
     'products.brands.destroy': { uri: 'products/brands/{brand}', methods: ['DELETE'], parameters: ['brand'] },
+    'products.units.store': { uri: 'products/units', methods: ['POST'] },
+    'products.product-groups.store': { uri: 'products/product-groups', methods: ['POST'] },
     'products.lookup-barcode': { uri: 'products/lookup-barcode', methods: ['GET', 'HEAD'] },
     'products.edit': { uri: 'products/{product}/edit', methods: ['GET', 'HEAD'], parameters: ['product'] },
     'products.update': { uri: 'products/{product}', methods: ['PUT'], parameters: ['product'] },
     'products.update.post': { uri: 'products/{product}', methods: ['POST'], parameters: ['product'] },
     'products.destroy': { uri: 'products/{product}', methods: ['DELETE'], parameters: ['product'] },
     'products.inspect': { uri: 'products/{product}/inspect', methods: ['GET', 'HEAD'], parameters: ['product'] },
+    'barcodes.index': { uri: 'barcodes', methods: ['GET', 'HEAD'] },
 
     // Categories & Brands
     'categories.index': { uri: 'categories', methods: ['GET', 'HEAD'] },
@@ -59,6 +63,14 @@ export const ziggyRoutes = {
     'brands.store': { uri: 'brands', methods: ['POST'] },
     'brands.update': { uri: 'brands/{brand}', methods: ['PUT'], parameters: ['brand'] },
     'brands.destroy': { uri: 'brands/{brand}', methods: ['DELETE'], parameters: ['brand'] },
+    'product-groups.index': { uri: 'product-groups', methods: ['GET', 'HEAD'] },
+    'product-groups.store': { uri: 'product-groups', methods: ['POST'] },
+    'product-groups.update': { uri: 'product-groups/{group}', methods: ['PUT'], parameters: ['group'] },
+    'product-groups.destroy': { uri: 'product-groups/{group}', methods: ['DELETE'], parameters: ['group'] },
+    'units.index': { uri: 'units', methods: ['GET', 'HEAD'] },
+    'units.store': { uri: 'units', methods: ['POST'] },
+    'units.update': { uri: 'units/{unit}', methods: ['PUT'], parameters: ['unit'] },
+    'units.destroy': { uri: 'units/{unit}', methods: ['DELETE'], parameters: ['unit'] },
 
     // Vendors & Dues
     'vendors.index': { uri: 'vendors', methods: ['GET', 'HEAD'] },
@@ -77,16 +89,24 @@ export const ziggyRoutes = {
     // Purchases
     'purchases.index': { uri: 'purchases', methods: ['GET', 'HEAD'] },
     'purchases.create': { uri: 'purchases/create', methods: ['GET', 'HEAD'] },
+    'purchases.orders.new': { uri: 'purchases/orders/new', methods: ['GET', 'HEAD'] },
+    'purchases.invoices.create': { uri: 'purchases/invoices/create', methods: ['GET', 'HEAD'] },
+    'purchases.invoices.store': { uri: 'purchases/invoices', methods: ['POST'] },
+    'purchases.pending-approvals': { uri: 'purchases/pending-approvals', methods: ['GET', 'HEAD'] },
     'purchases.store': { uri: 'purchases', methods: ['POST'] },
     'purchases.edit': { uri: 'purchases/{order}/edit', methods: ['GET', 'HEAD'], parameters: ['order'] },
     'purchases.update': { uri: 'purchases/{order}', methods: ['PUT'], parameters: ['order'] },
     'purchases.mark-ordered': { uri: 'purchases/{order}/mark-ordered', methods: ['POST'], parameters: ['order'] },
+    'purchases.approve': { uri: 'purchases/{order}/approve', methods: ['POST'], parameters: ['order'] },
+    'purchases.reject': { uri: 'purchases/{order}/reject', methods: ['POST'], parameters: ['order'] },
     'purchases.receive': { uri: 'purchases/{order}/receive', methods: ['POST'], parameters: ['order'] },
     'purchases.cancel': { uri: 'purchases/{order}/cancel', methods: ['POST'], parameters: ['order'] },
     'purchases.close': { uri: 'purchases/{order}/close', methods: ['POST'], parameters: ['order'] },
     'purchases.pay': { uri: 'purchases/{order}/pay', methods: ['POST'], parameters: ['order'] },
     'purchases.pdf': { uri: 'purchases/{order}/pdf', methods: ['GET', 'HEAD'], parameters: ['order'] },
     'purchases.voucher': { uri: 'purchases/{order}/voucher', methods: ['GET', 'HEAD'], parameters: ['order'] },
+    'purchases.reports.index': { uri: 'purchases/reports', methods: ['GET', 'HEAD'] },
+    'purchases.reports.print': { uri: 'purchases/reports/print', methods: ['GET', 'HEAD'] },
 
     // Sales & POS
     'sales.index': { uri: 'sales', methods: ['GET', 'HEAD'] },
@@ -209,6 +229,11 @@ export const ziggyRoutes = {
     'settings.team.members.add': { uri: 'settings/team/members', methods: ['POST'] },
     'settings.team.members.update': { uri: 'settings/team/members/{user}', methods: ['PUT'], parameters: ['user'] },
     'settings.team.members.remove': { uri: 'settings/team/members/{user}', methods: ['DELETE'], parameters: ['user'] },
+    'settings.tax-compliance': { uri: 'settings/tax-compliance', methods: ['GET', 'HEAD'] },
+    'settings.tax-compliance.update': { uri: 'settings/tax-compliance', methods: ['PUT'] },
+    'settings.tax-compliance.challans.store': { uri: 'settings/tax-compliance/challans', methods: ['POST'] },
+    'settings.tax-compliance.challans.destroy': { uri: 'settings/tax-compliance/challans/{challan}', methods: ['DELETE'], parameters: ['challan'] },
+    'settings.tax-compliance.export': { uri: 'settings/tax-compliance/export-mushak', methods: ['GET', 'HEAD'] },
 
     // Accounting & Finance
     'bank-accounts.index': { uri: 'accounting/bank-accounts', methods: ['GET', 'HEAD'] },

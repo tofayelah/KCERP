@@ -2,6 +2,13 @@ import express from 'express';
 import crypto from 'crypto';
 import { getPlanModulesMap } from '../planModules.js';
 import { getUserTeamRoleKey } from '../rolePermissions.js';
+import {
+    renderModernVoucherHtml,
+    computeSupplierPreviousDue,
+    computeCustomerPreviousDue,
+    isPurchaseCommitted,
+    fmtMoney,
+} from '../utils/modernVoucherRenderer.js';
 
 const PRINT_TOKEN_SECRET = process.env.PRINT_TOKEN_SECRET || crypto.randomBytes(32).toString('hex');
 
@@ -38,53 +45,20 @@ function verifyReportPrintToken(token, store) {
     }
 }
 
-function renderPrintableInvoiceHtml(title, subtitle, rows, totals, brandName = 'InoManage') {
-    const rowHtml = rows
-        .map(
-            (r, i) => `
-        <tr>
-            <td>${i + 1}</td>
-            <td>${r.name}</td>
-            <td style="text-align:center;">${r.qty}</td>
-            <td style="text-align:right;">৳${Number(r.price).toLocaleString()}</td>
-            <td style="text-align:right;">৳${Number(r.total).toLocaleString()}</td>
-        </tr>`
-        )
-        .join('');
-    return `<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="utf-8" />
-    <title>${title}</title>
-    <style>
-        body { font-family: system-ui, -apple-system, sans-serif; color: #0f172a; padding: 32px; max-width: 780px; margin: auto; }
-        .header { display: flex; justify-content: space-between; border-bottom: 2px solid #e2e8f0; padding-bottom: 16px; margin-bottom: 24px; }
-        table { width: 100%; border-collapse: collapse; margin: 20px 0; font-size: 14px; }
-        th, td { border-bottom: 1px solid #e2e8f0; padding: 10px 8px; text-align: left; }
-        th { background: #f8fafc; font-size: 12px; text-transform: uppercase; color: #64748b; }
-        .totals { text-align: right; font-size: 15px; margin-top: 16px; }
-        .btn { background: #4f46e5; color: #fff; border: none; padding: 8px 16px; border-radius: 8px; cursor: pointer; font-weight: 600; }
-        @media print { .no-print { display: none; } }
-    </style>
-</head>
-<body>
-    <div class="header">
-        <div>
-            <h2 style="margin:0;">${brandName}</h2>
-            <p style="margin:4px 0 0;color:#64748b;">${subtitle}</p>
-        </div>
-        <div style="text-align:right;">
-            <h3 style="margin:0;">${title}</h3>
-            <button class="btn no-print" onclick="window.print()" style="margin-top:8px;">Print / Save PDF</button>
-        </div>
-    </div>
-    <table>
-        <thead><tr><th>#</th><th>Item Description</th><th style="text-align:center;">Qty</th><th style="text-align:right;">Unit Price</th><th style="text-align:right;">Total</th></tr></thead>
-        <tbody>${rowHtml}</tbody>
-    </table>
-    <div class="totals">${totals}</div>
-</body>
-</html>`;
+function buildCompanyVoucherMeta(team, store) {
+    const t = team || {};
+    const brandName = t.name || store.siteSettings?.brand_name || 'RetailCore';
+    return {
+        name: brandName,
+        legal_name: t.legal_name || brandName,
+        address: t.address || '',
+        phone: t.phone || '',
+        email: t.email || '',
+        bin_number: t.bin_number || t.tax_id || '',
+        logo_url: t.logo_url || null,
+        invoice_footer: t.invoice_footer || `Thank you for doing business with ${brandName}.`,
+        currency_symbol: t.currency_symbol || '৳',
+    };
 }
 
 export function createSalesAndProcurementRouter(store, inertia) {
@@ -324,27 +298,52 @@ export function createSalesAndProcurementRouter(store, inertia) {
         const warehouseId = targetWh?.id || null;
         const customerId = targetCust?.id || null;
         const discount = Math.max(0, Number(req.body.discount_amount || req.body.discount || 0));
-        const tax = Math.max(0, Number(req.body.tax_amount || req.body.tax || 0));
         const shippingCost = Math.max(0, Number(req.body.shipping_cost || 0));
 
         let subtotal = 0;
+        let computedItemTaxTotal = 0;
+        let exclusiveItemTaxTotal = 0;
         const orderItems = items.map((it) => {
             const p = store.getProduct(it.product_id, teamId);
             const qty = Math.max(1, Number(it.quantity || 1));
             const price = Math.max(0, Number(it.unit_price ?? p?.selling_price ?? 0));
             const lineTotal = qty * price;
+            const itemTaxRate = Math.max(0, Number(it.tax_rate ?? p?.tax_rate ?? 0));
+            const itemTaxType = String(it.tax_type || p?.tax_type || 'exclusive').toLowerCase();
+            const itemTaxAmt =
+                itemTaxRate > 0 && itemTaxType !== 'exempt'
+                    ? itemTaxType === 'inclusive'
+                        ? Number(((lineTotal * itemTaxRate) / (100 + itemTaxRate)).toFixed(2))
+                        : Number(((lineTotal * itemTaxRate) / 100).toFixed(2))
+                    : 0;
             subtotal += lineTotal;
+            computedItemTaxTotal += itemTaxAmt;
+            if (itemTaxType !== 'inclusive') exclusiveItemTaxTotal += itemTaxAmt;
             return {
                 id: store.genId(),
                 product_id: p ? p.id : Number(it.product_id),
                 product_variant_id: it.product_variant_id || null,
                 quantity: qty,
                 unit_price: price,
+                tax_rate: itemTaxRate,
+                tax_type: itemTaxType,
+                tax_amount: itemTaxAmt,
                 total_price: lineTotal,
             };
         });
 
-        const preLoyaltyTotal = Math.max(0, subtotal - discount + tax + shippingCost);
+        const hasExplicitTax = req.body.tax_amount !== undefined || req.body.tax !== undefined;
+        const tax = Math.max(
+            0,
+            Number((hasExplicitTax ? Number(req.body.tax_amount ?? req.body.tax ?? 0) : computedItemTaxTotal).toFixed(2))
+        );
+        const allItemsInclusive = orderItems.length > 0 && orderItems.every((it) => it.tax_type === 'inclusive');
+        const taxAddedToCustomerTotal = allItemsInclusive && !Number(req.body.manual_tax_rate || 0)
+            ? 0
+            : hasExplicitTax
+              ? Math.min(tax, exclusiveItemTaxTotal > 0 ? tax : allItemsInclusive ? 0 : tax)
+              : Number(exclusiveItemTaxTotal.toFixed(2));
+        const preLoyaltyTotal = Math.max(0, subtotal - discount + taxAddedToCustomerTotal + shippingCost);
         const requestedRedeemPoints = Math.floor(Number(req.body.redeem_points || 0));
         let loyaltyPointsRedeemed = 0;
         let loyaltyDiscount = 0;
@@ -513,21 +512,85 @@ export function createSalesAndProcurementRouter(store, inertia) {
         const order = req.params.order ? teamOrders.find((o) => o.id === Number(req.params.order)) : teamOrders[teamOrders.length - 1];
         if (!order) return res.status(404).send('Order not found');
         const hydrated = store.hydrateSalesOrder(order);
-        const rows = hydrated.items.map((it) => ({
+        const company = buildCompanyVoucherMeta(req.currentTeam, store);
+        const sym = company.currency_symbol;
+        const rows = (hydrated.items || []).map((it) => ({
             name: it.product?.name || 'Item',
-            qty: it.quantity,
-            price: it.unit_price,
-            total: it.total_price,
+            size_style: it.product?.size_style || '',
+            barcode: it.product?.barcode || '',
+            sku: it.product?.sku || '',
+            qty: Number(it.quantity || 0),
+            unit: it.product?.unit || 'PCS',
+            price: Number(it.unit_price || 0),
+            discount: Number(it.discount || 0),
+            total: Number(it.total_price || 0),
         }));
-        const brandName = req.currentTeam?.name || store.siteSettings.brand_name;
+        const subtotalAmt = Number(hydrated.subtotal || 0);
+        const discountAmt = Number(hydrated.discount_amount || 0);
+        const taxAmt = Number(hydrated.tax_amount || 0);
+        const totalAmt = Number(hydrated.total_amount || 0);
+        const paidAmt = Number(hydrated.paid_amount || 0);
+        const dueAmt = Number(hydrated.due_amount || 0);
+        const prevDue = hydrated.customer_id
+            ? computeCustomerPreviousDue(store, teamId, hydrated.customer_id, order)
+            : 0;
+        const presentDue = Number((prevDue + dueAmt).toFixed(2));
+
+        const summaryLines = [
+            { label: 'Gross Subtotal', amount: subtotalAmt },
+            ...(discountAmt > 0 ? [{ label: 'Discount (-)', value: `-${fmtMoney(discountAmt, sym)}`, type: 'discount' }] : []),
+            ...(taxAmt > 0 ? [{ label: 'VAT / Tax', amount: taxAmt }] : []),
+            { label: 'Net Invoice Total', amount: totalAmt, type: 'subtotal' },
+            ...(prevDue > 0
+                ? [
+                      { label: 'Customer Previous Due (+)', amount: prevDue, type: 'previous_due' },
+                      { label: 'Total Receivable', amount: Number((totalAmt + prevDue).toFixed(2)), type: 'total_payable' },
+                  ]
+                : []),
+            { label: `Amount Paid (${String(hydrated.payment_method || 'Cash').toUpperCase()})`, amount: paidAmt, type: 'paid' },
+            {
+                label: prevDue > 0 ? 'Present Outstanding Due' : 'Balance Due',
+                amount: presentDue,
+                type: 'due_highlight',
+                subtext: presentDue <= 0 ? 'Settled in full' : 'Receivable balance',
+            },
+        ];
+
         return res.send(
-            renderPrintableInvoiceHtml(
-                `POS Receipt #${hydrated.order_number}`,
-                `Customer: ${hydrated.customer?.name || 'Walk-in'} | Date: ${hydrated.order_date}`,
+            renderModernVoucherHtml({
+                documentType: 'POS Sales Receipt',
+                documentNo: hydrated.order_number || `POS-${hydrated.id}`,
+                status: hydrated.payment_status || hydrated.status || 'PAID',
+                issueDate: hydrated.order_date || '',
+                company,
+                partyTitle: 'Customer',
+                party: {
+                    name: hydrated.customer?.name || 'Walk-in Customer',
+                    phone: hydrated.customer?.phone || '',
+                    email: hydrated.customer?.email || '',
+                    address: hydrated.customer?.address || '',
+                },
+                metaTitle: 'Fulfillment & Terminal',
+                metaRows: [
+                    { label: 'Outlet / Warehouse', value: hydrated.warehouse?.name || 'Main Store' },
+                    { label: 'Channel', value: 'Point of Sale (POS)' },
+                ],
+                paymentTitle: 'Dates & Settlement',
+                paymentRows: [
+                    { label: 'Sale Date', value: hydrated.order_date || '—', mono: true },
+                    { label: 'Payment Method', value: String(hydrated.payment_method || 'CASH').toUpperCase(), mono: true },
+                    { label: 'Payment Status', value: String(hydrated.payment_status || 'PAID').toUpperCase() },
+                ],
+                priceColumnLabel: 'Unit Price',
+                showSkuColumn: true,
                 rows,
-                `<div>Subtotal: ৳${hydrated.subtotal.toLocaleString()}</div><div>Discount: ৳${hydrated.discount_amount.toLocaleString()}</div><div><strong>Total: ৳${hydrated.total_amount.toLocaleString()}</strong></div><div>Paid: ৳${hydrated.paid_amount.toLocaleString()}</div>`,
-                brandName
-            )
+                summaryLines,
+                wordsAmount: totalAmt,
+                wordsLabel: 'Net Total in Words',
+                notes: hydrated.notes || 'Thank you for shopping with us.',
+                signatures: ['Cashier / Sales Desk', 'Verified By', 'Customer Signature'],
+                autoPrint: req.query.print === '1',
+            })
         );
     });
 
@@ -627,24 +690,45 @@ export function createSalesAndProcurementRouter(store, inertia) {
         const customerId = customerObj?.id || null;
 
         const discount = Math.max(0, Number(req.body.discount_amount || 0));
-        const tax = Math.max(0, Number(req.body.tax_amount || 0));
         let subtotal = 0;
+        let computedItemTaxTotal = 0;
+        let exclusiveItemTaxTotal = 0;
         const orderItems = items.map((it) => {
             const p = store.getProduct(it.product_id, teamId);
             const qty = Math.max(1, Number(it.quantity || 1));
             const price = Math.max(0, Number(it.unit_price ?? p?.selling_price ?? 0));
             const lineTotal = qty * price;
+            const itemTaxRate = Math.max(0, Number(it.tax_rate ?? p?.tax_rate ?? 0));
+            const itemTaxType = String(it.tax_type || p?.tax_type || 'exclusive').toLowerCase();
+            const itemTaxAmt =
+                itemTaxRate > 0 && itemTaxType !== 'exempt'
+                    ? itemTaxType === 'inclusive'
+                        ? Number(((lineTotal * itemTaxRate) / (100 + itemTaxRate)).toFixed(2))
+                        : Number(((lineTotal * itemTaxRate) / 100).toFixed(2))
+                    : 0;
             subtotal += lineTotal;
+            computedItemTaxTotal += itemTaxAmt;
+            if (itemTaxType !== 'inclusive') exclusiveItemTaxTotal += itemTaxAmt;
             return {
                 id: store.genId(),
                 product_id: p ? p.id : Number(it.product_id),
                 product_variant_id: null,
                 quantity: qty,
                 unit_price: price,
+                tax_rate: itemTaxRate,
+                tax_type: itemTaxType,
+                tax_amount: itemTaxAmt,
                 total_price: lineTotal,
             };
         });
-        const total = Math.max(0, subtotal - discount + tax);
+        const hasExplicitTax = req.body.tax_amount !== undefined;
+        const tax = Math.max(0, Number((hasExplicitTax ? Number(req.body.tax_amount || 0) : computedItemTaxTotal).toFixed(2)));
+        const manualRate = Number(req.body.tax_rate || 0);
+        const allItemsInclusive = orderItems.length > 0 && orderItems.every((it) => it.tax_type === 'inclusive');
+        const taxAddedToCustomerTotal =
+            manualRate > 0 ? tax : allItemsInclusive ? 0 : hasExplicitTax ? tax : Number(exclusiveItemTaxTotal.toFixed(2));
+        const shippingCost = Math.max(0, Number(req.body.shipping_cost || 0));
+        const total = Math.max(0, subtotal - discount + taxAddedToCustomerTotal + shippingCost);
         const paid = Math.max(0, Number(req.body.paid_amount || 0));
         const due = Math.max(0, total - paid);
         const orderId = store.genId();
@@ -753,21 +837,99 @@ export function createSalesAndProcurementRouter(store, inertia) {
         const o = store.salesOrders.find((x) => x.id === Number(req.params.order) && Number(x.team_id) === teamId);
         if (!o) return res.status(404).send('Order not found');
         const hydrated = store.hydrateSalesOrder(o);
-        const rows = hydrated.items.map((it) => ({
+        const company = buildCompanyVoucherMeta(req.currentTeam, store);
+        const sym = company.currency_symbol;
+        const isPackingSlip = req.path.endsWith('/packing-slip');
+        const isPosReceipt = req.path.endsWith('/pos') || req.path.endsWith('/receipt');
+
+        const rows = (hydrated.items || []).map((it) => ({
             name: it.product?.name || 'Item',
-            qty: it.quantity,
-            price: it.unit_price,
-            total: it.total_price,
+            size_style: it.product?.size_style || '',
+            barcode: it.product?.barcode || '',
+            sku: it.product?.sku || '',
+            qty: Number(it.quantity || 0),
+            unit: it.product?.unit || 'PCS',
+            price: Number(it.unit_price || 0),
+            discount: Number(it.discount || 0),
+            total: Number(it.total_price || 0),
         }));
-        const brandName = req.currentTeam?.name || store.siteSettings.brand_name;
+
+        const subtotalAmt = Number(hydrated.subtotal || 0);
+        const discountAmt = Number(hydrated.discount_amount || 0);
+        const taxAmt = Number(hydrated.tax_amount || 0);
+        const totalAmt = Number(hydrated.total_amount || 0);
+        const paidAmt = Number(hydrated.paid_amount || 0);
+        const dueAmt = Number(hydrated.due_amount || 0);
+        const prevDue = hydrated.customer_id
+            ? computeCustomerPreviousDue(store, teamId, hydrated.customer_id, o)
+            : 0;
+        const presentDue = Number((prevDue + dueAmt).toFixed(2));
+
+        const summaryLines = isPackingSlip
+            ? [
+                  { label: 'Total Line Items', value: String(rows.length) },
+                  { label: 'Total Units Dispatched', value: String(rows.reduce((s, r) => s + r.qty, 0)), type: 'subtotal' },
+                  { label: 'Dispatch Status', value: String(hydrated.status || 'CONFIRMED').toUpperCase() },
+              ]
+            : [
+                  { label: 'Gross Subtotal', amount: subtotalAmt },
+                  ...(discountAmt > 0 ? [{ label: 'Discount (-)', value: `-${fmtMoney(discountAmt, sym)}`, type: 'discount' }] : []),
+                  ...(taxAmt > 0 ? [{ label: 'VAT / Tax', amount: taxAmt }] : []),
+                  { label: 'Net Invoice Total', amount: totalAmt, type: 'subtotal' },
+                  ...(prevDue > 0
+                      ? [
+                            { label: 'Customer Previous Due (+)', amount: prevDue, type: 'previous_due' },
+                            { label: 'Total Receivable', amount: Number((totalAmt + prevDue).toFixed(2)), type: 'total_payable' },
+                        ]
+                      : []),
+                  { label: `Amount Paid (${String(hydrated.payment_method || 'Cash').toUpperCase()})`, amount: paidAmt, type: 'paid' },
+                  {
+                      label: prevDue > 0 ? 'Present Outstanding Due' : 'Outstanding Balance',
+                      amount: presentDue,
+                      type: 'due_highlight',
+                      subtext: presentDue <= 0 ? 'Paid in full' : 'Current receivable due',
+                  },
+              ];
+
         return res.send(
-            renderPrintableInvoiceHtml(
-                `Invoice #${hydrated.order_number}`,
-                `Customer: ${hydrated.customer?.name || 'Walk-in'} | Date: ${hydrated.order_date}`,
+            renderModernVoucherHtml({
+                documentType: isPackingSlip ? 'Packing Slip' : isPosReceipt ? 'Sales Receipt' : 'Sales Tax Invoice',
+                documentNo: hydrated.order_number || `INV-${hydrated.id}`,
+                status: hydrated.payment_status || hydrated.status || 'CONFIRMED',
+                issueDate: hydrated.order_date || '',
+                dueDate: hydrated.due_date || '',
+                company,
+                partyTitle: 'Bill To (Customer)',
+                party: {
+                    name: hydrated.customer?.name || 'Walk-in Customer',
+                    phone: hydrated.customer?.phone || '',
+                    email: hydrated.customer?.email || '',
+                    address: hydrated.customer?.address || '',
+                },
+                metaTitle: 'Fulfillment & Dispatch',
+                metaRows: [
+                    { label: 'Warehouse Hub', value: hydrated.warehouse?.name || 'Main Warehouse' },
+                    { label: 'Order Status', value: String(hydrated.status || 'CONFIRMED').toUpperCase() },
+                ],
+                paymentTitle: 'Dates & Settlement',
+                paymentRows: [
+                    { label: 'Invoice Date', value: hydrated.order_date || '—', mono: true },
+                    ...(hydrated.due_date ? [{ label: 'Due Date', value: hydrated.due_date, mono: true }] : []),
+                    { label: 'Payment Method', value: String(hydrated.payment_method || 'CASH').toUpperCase(), mono: true },
+                ],
+                priceColumnLabel: 'Unit Price',
+                showSkuColumn: true,
+                hidePrices: isPackingSlip,
                 rows,
-                `<div><strong>Total: ৳${hydrated.total_amount.toLocaleString()}</strong></div><div>Paid: ৳${hydrated.paid_amount.toLocaleString()} | Due: ৳${hydrated.due_amount.toLocaleString()}</div>`,
-                brandName
-            )
+                summaryLines,
+                wordsAmount: isPackingSlip ? null : totalAmt,
+                wordsLabel: 'Net Invoice in Words',
+                notes: hydrated.notes || 'Goods once sold are subject to standard return policy.',
+                signatures: isPackingSlip
+                    ? ['Packed By', 'Checked By', 'Received By']
+                    : ['Prepared By', 'Accounts Verified', 'Customer Signature'],
+                autoPrint: req.query.print === '1',
+            })
         );
     });
 
@@ -785,34 +947,1047 @@ export function createSalesAndProcurementRouter(store, inertia) {
         if (status) list = list.filter((o) => o.status === status);
         if (supplierId) list = list.filter((o) => o.supplier_id === supplierId);
 
+        const committedPOs = teamPOs.filter(isPurchaseCommitted);
+        const pendingApprovalsCount = teamPOs.filter((o) => String(o.status || '').toLowerCase() === 'pending_approval').length;
+        const pendingOrdersCount = teamPOs.filter((o) => ['pending_approval', 'draft', 'ordered', 'partially_received'].includes(String(o.status || '').toLowerCase())).length;
+        const totalPayables = committedPOs.reduce((s, o) => s + Number(o.due_amount || 0), 0);
+
         return renderInertia(req, res, 'Purchases/Index', {
             orders: store.paginate(list, req.query.page, 15, '/purchases', req.query),
             suppliers: store.forTeam(store.suppliers, teamId),
             warehouses: store.forTeam(store.warehouses, teamId),
             financialAccounts: store.forTeam(store.financialAccounts, teamId),
             metrics: {
+                total_inbound: teamPOs.length,
                 total_orders: teamPOs.length,
-                total_spend: teamPOs.reduce((s, o) => s + Number(o.total_amount || 0), 0),
-                total_paid: teamPOs.reduce((s, o) => s + Number(o.paid_amount || 0), 0),
-                total_due: teamPOs.reduce((s, o) => s + Number(o.due_amount || 0), 0),
+                pending_approvals: pendingApprovalsCount,
+                pending_orders: pendingOrdersCount,
+                total_payables: Number(totalPayables.toFixed(2)),
+                total_spend: committedPOs.reduce((s, o) => s + Number(o.total_amount || 0), 0),
+                total_paid: committedPOs.reduce((s, o) => s + Number(o.paid_amount || 0), 0),
+                total_due: Number(totalPayables.toFixed(2)),
             },
             filters: { search: req.query.search || '', status, supplier_id: req.query.supplier_id || '' },
+            printToken: createReportPrintToken(req.currentUser?.id, teamId),
         });
     });
 
-    router.get('/purchases/create', (req, res) => {
+    // Dedicated Purchase Pending Approval Queue
+    router.get('/purchases/pending-approvals', (req, res) => {
+        const teamId = getTeamId(req);
+        if (!teamId) return res.redirect('/admin');
+        const tab = String(req.query.tab || 'pending_approval').trim().toLowerCase(); // 'pending_approval' | 'draft' | 'approved' | 'rejected' | 'all'
+        const search = String(req.query.search || '').trim().toLowerCase();
+        const supplierId = req.query.supplier_id ? Number(req.query.supplier_id) : null;
+        const warehouseId = req.query.warehouse_id ? Number(req.query.warehouse_id) : null;
+
+        const isVoucher = (po) =>
+            po.document_type === 'purchase_invoice' ||
+            String(po.voucher_no || po.order_number || '').toUpperCase().startsWith('PV-');
+
+        const allVouchers = store
+            .forTeam(store.purchaseOrders, teamId)
+            .filter((po) => isVoucher(po) || String(po.status || '').toLowerCase() === 'pending_approval')
+            .reverse()
+            .map(store.hydratePurchaseOrder);
+
+        const pendingList = allVouchers.filter((v) => String(v.status || '').toLowerCase() === 'pending_approval');
+        const draftList = allVouchers.filter((v) => String(v.status || '').toLowerCase() === 'draft');
+        const approvedList = allVouchers.filter((v) => String(v.status || '').toLowerCase() === 'received');
+        const rejectedList = allVouchers.filter((v) => String(v.status || '').toLowerCase() === 'rejected');
+
+        let list = allVouchers;
+        if (tab === 'pending_approval') list = pendingList;
+        else if (tab === 'draft') list = draftList;
+        else if (tab === 'approved') list = approvedList;
+        else if (tab === 'rejected') list = rejectedList;
+
+        if (supplierId) list = list.filter((v) => Number(v.supplier_id) === supplierId);
+        if (warehouseId) list = list.filter((v) => Number(v.warehouse_id) === warehouseId);
+        if (search) {
+            list = list.filter((v) => {
+                const itemsText = (v.items || [])
+                    .map((it) => `${it.product?.name || ''} ${it.product?.size_style || ''} ${it.product?.sku || ''}`)
+                    .join(' ');
+                const hay = [
+                    v.voucher_no,
+                    v.order_number,
+                    v.po_number,
+                    v.supplier_invoice_number,
+                    v.supplier?.name,
+                    v.supplier?.phone,
+                    v.warehouse?.name,
+                    itemsText,
+                ]
+                    .filter(Boolean)
+                    .join(' ')
+                    .toLowerCase();
+                return hay.includes(search);
+            });
+        }
+
+        const pendingTotalQty = pendingList.reduce(
+            (sum, v) => sum + (v.items || []).reduce((s, it) => s + Number(it.quantity || 0), 0),
+            0
+        );
+        const pendingTotalValue = pendingList.reduce((sum, v) => sum + Number(v.total_amount || 0), 0);
+
+        return renderInertia(req, res, 'Purchases/PendingApprovals', {
+            vouchers: store.paginate(list, req.query.page, 15, '/purchases/pending-approvals', req.query),
+            suppliers: store.forTeam(store.suppliers, teamId),
+            warehouses: store.forTeam(store.warehouses, teamId),
+            counts: {
+                pending_approval: pendingList.length,
+                draft: draftList.length,
+                approved: approvedList.length,
+                rejected: rejectedList.length,
+                all: allVouchers.length,
+            },
+            metrics: {
+                pending_count: pendingList.length,
+                pending_qty: Number(pendingTotalQty.toFixed(2)),
+                pending_value: Number(pendingTotalValue.toFixed(2)),
+                approved_count: approvedList.length,
+                rejected_count: rejectedList.length,
+            },
+            filters: {
+                tab,
+                search: req.query.search || '',
+                supplier_id: req.query.supplier_id || '',
+                warehouse_id: req.query.warehouse_id || '',
+            },
+            printToken: createReportPrintToken(req.currentUser?.id, teamId),
+        });
+    });
+
+    function escapePrHtml(val) {
+        return String(val ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function computePurchaseReportData(teamId, query = {}) {
+        const fromDate = String(query.from_date || '').trim();
+        const toDate = String(query.to_date || '').trim();
+        const docType = String(query.doc_type || 'all').trim().toLowerCase(); // 'all' | 'pv' | 'po'
+        const supplierId = query.supplier_id ? Number(query.supplier_id) : null;
+        const warehouseId = query.warehouse_id ? Number(query.warehouse_id) : null;
+        const paymentStatus = String(query.payment_status || 'all').trim().toLowerCase(); // 'all' | 'paid' | 'partial' | 'unpaid'
+        const search = String(query.search || '').trim().toLowerCase();
+
+        const teamProducts = store.forTeam(store.products, teamId).map(store.hydrateProduct);
+        const productMap = new Map(teamProducts.map((p) => [Number(p.id), p]));
+
+        const allRecords = store
+            .forTeam(store.purchaseOrders, teamId)
+            .filter(isPurchaseCommitted)
+            .map(store.hydratePurchaseOrder);
+
+        const filtered = allRecords
+            .filter((rec) => {
+                const isPv =
+                    rec.document_type === 'purchase_invoice' ||
+                    String(rec.voucher_no || rec.order_number || '')
+                        .toUpperCase()
+                        .startsWith('PV-');
+                if (docType === 'pv' && !isPv) return false;
+                if (docType === 'po' && isPv) return false;
+
+                const recDate = String(rec.order_date || '').slice(0, 10);
+                if (fromDate && recDate && recDate < fromDate) return false;
+                if (toDate && recDate && recDate > toDate) return false;
+
+                if (supplierId && Number(rec.supplier_id) !== supplierId) return false;
+                if (warehouseId && Number(rec.warehouse_id) !== warehouseId) return false;
+
+                const recPayStatus = String(
+                    rec.payment_status ||
+                        (Number(rec.due_amount || 0) <= 0 ? 'paid' : Number(rec.paid_amount || 0) > 0 ? 'partial' : 'unpaid')
+                ).toLowerCase();
+                if (paymentStatus !== 'all' && recPayStatus !== paymentStatus) return false;
+
+                if (search) {
+                    const itemHay = (rec.items || [])
+                        .map((it) => {
+                            const prod = productMap.get(Number(it.product_id)) || it.product || {};
+                            return `${prod.name || ''} ${prod.size_style || ''} ${prod.sku || ''} ${prod.barcode || ''}`;
+                        })
+                        .join(' ');
+                    const hay = [
+                        rec.voucher_no,
+                        rec.order_number,
+                        rec.po_number,
+                        rec.supplier?.name,
+                        rec.supplier?.phone,
+                        rec.supplier_invoice_number,
+                        rec.supplier_ref,
+                        rec.warehouse?.name,
+                        itemHay,
+                    ]
+                        .filter(Boolean)
+                        .join(' ')
+                        .toLowerCase();
+                    if (!hay.includes(search)) return false;
+                }
+                return true;
+            })
+            .sort((a, b) => {
+                const da = String(a.order_date || '');
+                const db = String(b.order_date || '');
+                if (da !== db) return db.localeCompare(da);
+                return Number(b.id || 0) - Number(a.id || 0);
+            });
+
+        // 1. Register Rows (Voucher-wise)
+        const registerRows = [];
+        const itemAgg = new Map();
+        const supplierAgg = new Map();
+
+        let totalGross = 0;
+        let totalDiscount = 0;
+        let totalCharges = 0;
+        let totalNet = 0;
+        let totalPaid = 0;
+        let totalDue = 0;
+        let totalQty = 0;
+        let pvCount = 0;
+        let poCount = 0;
+        let unpaidOrPartialCount = 0;
+
+        for (const rec of filtered) {
+            const isPv =
+                rec.document_type === 'purchase_invoice' ||
+                String(rec.voucher_no || rec.order_number || '')
+                    .toUpperCase()
+                    .startsWith('PV-');
+            if (isPv) pvCount += 1;
+            else poCount += 1;
+
+            const items = Array.isArray(rec.items) ? rec.items : [];
+            const recQty = items.reduce((s, it) => s + Number(it.quantity || 0), 0);
+            const itemsGross = items.reduce((s, it) => s + Number(it.quantity || 0) * Number(it.unit_cost || 0), 0);
+            const gross = items.length > 0 ? itemsGross : Number(rec.subtotal || 0);
+            const discount = Number(rec.discount_amount ?? Number(rec.line_discount_total || 0) + Number(rec.header_discount || 0));
+            const charges = Number(rec.shipping_cost || 0) + Number(rec.other_cost || 0);
+            // Unit-cost-only purchase total: never include VAT/Tax on vendor purchases or purchase reports
+            const net = Math.max(0, Number((gross - discount + charges).toFixed(2)));
+            const paid = Math.min(net, Number(rec.paid_amount || 0));
+            const due = Math.max(0, Number((net - paid).toFixed(2)));
+            const payStatus = String(due <= 0 ? 'paid' : paid > 0 ? 'partial' : 'unpaid').toLowerCase();
+
+            if (due > 0) unpaidOrPartialCount += 1;
+
+            totalGross += gross;
+            totalDiscount += discount;
+            totalCharges += charges;
+            totalNet += net;
+            totalPaid += paid;
+            totalDue += due;
+            totalQty += recQty;
+
+            const refNo = rec.voucher_no || rec.order_number || rec.po_number || `#${rec.id}`;
+            registerRows.push({
+                id: rec.id,
+                date: rec.order_date || '',
+                reference_no: refNo,
+                doc_type: isPv ? 'PV' : 'PO',
+                doc_label: isPv ? 'Purchase Entry' : 'Purchase Order',
+                supplier_id: rec.supplier_id,
+                supplier_name: rec.supplier?.name || 'Supplier',
+                supplier_phone: rec.supplier?.phone || '',
+                challan_no: rec.supplier_invoice_number || rec.supplier_ref || '',
+                warehouse_name: rec.warehouse?.name || 'Main Warehouse',
+                item_count: items.length,
+                total_qty: Number(recQty.toFixed(3)),
+                subtotal: Number(gross.toFixed(2)),
+                discount: Number(discount.toFixed(2)),
+                charges: Number(charges.toFixed(2)),
+                net_total: Number(net.toFixed(2)),
+                paid_amount: Number(paid.toFixed(2)),
+                due_amount: Number(due.toFixed(2)),
+                payment_status: payStatus,
+                status: rec.invoice_status || String(rec.status || 'ordered').toUpperCase(),
+                payment_method: rec.payment_method || rec.payment_terms || '—',
+            });
+
+            // 2. Item-wise aggregation (unit cost only — no VAT/Tax)
+            for (const it of items) {
+                const pid = Number(it.product_id || 0);
+                const prod = productMap.get(pid) || it.product || {};
+                const key = pid > 0 ? String(pid) : `${prod.name || 'item'}_${it.unit_cost || 0}`;
+                const qty = Number(it.quantity || 0);
+                const unitCost = Number(it.unit_cost || 0);
+                const lineDisc = Number(it.discount || 0);
+                const lineTotal = Math.max(0, Number((qty * unitCost - lineDisc).toFixed(2)));
+                const retailPrice = Number(it.unit_selling_price || prod.selling_price || prod.unit_price || 0);
+
+                if (!itemAgg.has(key)) {
+                    itemAgg.set(key, {
+                        product_id: pid,
+                        name: prod.name || it.product_name || 'Unnamed Product',
+                        size_style: prod.size_style || '',
+                        sku: prod.sku || prod.product_code || '',
+                        barcode: prod.barcode || '',
+                        category_name: prod.category?.name || 'Uncategorized',
+                        unit: it.unit || prod.unit || 'PCS',
+                        voucher_ids: new Set(),
+                        total_qty: 0,
+                        total_discount: 0,
+                        total_cost: 0,
+                        current_retail: retailPrice,
+                        last_purchase_date: rec.order_date || '',
+                    });
+                }
+                const entry = itemAgg.get(key);
+                entry.voucher_ids.add(rec.id);
+                entry.total_qty += qty;
+                entry.total_discount += lineDisc;
+                entry.total_cost += lineTotal;
+                if (retailPrice > 0) entry.current_retail = retailPrice;
+                if (rec.order_date && (!entry.last_purchase_date || rec.order_date > entry.last_purchase_date)) {
+                    entry.last_purchase_date = rec.order_date;
+                }
+            }
+
+            // 3. Supplier-wise aggregation
+            const supKey = String(rec.supplier_id || rec.supplier?.name || 'unknown');
+            if (!supplierAgg.has(supKey)) {
+                supplierAgg.set(supKey, {
+                    supplier_id: rec.supplier_id || null,
+                    supplier_name: rec.supplier?.name || 'Supplier',
+                    phone: rec.supplier?.phone || '',
+                    voucher_count: 0,
+                    pv_count: 0,
+                    po_count: 0,
+                    total_qty: 0,
+                    gross_purchase: 0,
+                    total_discount: 0,
+                    total_charges: 0,
+                    net_purchase: 0,
+                    total_paid: 0,
+                    total_due: 0,
+                    last_purchase_date: rec.order_date || '',
+                });
+            }
+            const sup = supplierAgg.get(supKey);
+            sup.voucher_count += 1;
+            if (isPv) sup.pv_count += 1;
+            else sup.po_count += 1;
+            sup.total_qty += recQty;
+            sup.gross_purchase += gross;
+            sup.total_discount += discount;
+            sup.total_charges += charges;
+            sup.net_purchase += net;
+            sup.total_paid += paid;
+            sup.total_due += due;
+            if (rec.order_date && (!sup.last_purchase_date || rec.order_date > sup.last_purchase_date)) {
+                sup.last_purchase_date = rec.order_date;
+            }
+        }
+
+        const itemRows = Array.from(itemAgg.values())
+            .map((it) => {
+                const avgCost = it.total_qty > 0 ? it.total_cost / it.total_qty : 0;
+                const estMargin = it.current_retail > 0 ? ((it.current_retail - avgCost) / it.current_retail) * 100 : 0;
+                return {
+                    product_id: it.product_id,
+                    name: it.name,
+                    size_style: it.size_style || '',
+                    sku: it.sku,
+                    barcode: it.barcode,
+                    category_name: it.category_name,
+                    unit: it.unit,
+                    voucher_count: it.voucher_ids.size,
+                    total_qty: Number(it.total_qty.toFixed(3)),
+                    avg_unit_cost: Number(avgCost.toFixed(2)),
+                    total_discount: Number(it.total_discount.toFixed(2)),
+                    total_cost: Number(it.total_cost.toFixed(2)),
+                    current_retail: Number(it.current_retail.toFixed(2)),
+                    est_margin_percent: Number(estMargin.toFixed(1)),
+                    last_purchase_date: it.last_purchase_date,
+                };
+            })
+            .sort((a, b) => b.total_cost - a.total_cost);
+
+        const supplierRows = Array.from(supplierAgg.values())
+            .map((s) => ({
+                ...s,
+                total_qty: Number(s.total_qty.toFixed(3)),
+                gross_purchase: Number(s.gross_purchase.toFixed(2)),
+                total_discount: Number(s.total_discount.toFixed(2)),
+                total_charges: Number(s.total_charges.toFixed(2)),
+                net_purchase: Number(s.net_purchase.toFixed(2)),
+                total_paid: Number(s.total_paid.toFixed(2)),
+                total_due: Number(s.total_due.toFixed(2)),
+                share_percent: totalNet > 0 ? Number(((s.net_purchase / totalNet) * 100).toFixed(1)) : 0,
+            }))
+            .sort((a, b) => b.net_purchase - a.net_purchase);
+
+        const voucherCount = registerRows.length;
+        const summary = {
+            voucher_count: voucherCount,
+            pv_count: pvCount,
+            po_count: poCount,
+            unique_items: itemRows.length,
+            unique_suppliers: supplierRows.length,
+            total_qty: Number(totalQty.toFixed(3)),
+            total_gross: Number(totalGross.toFixed(2)),
+            total_discount: Number(totalDiscount.toFixed(2)),
+            total_charges: Number(totalCharges.toFixed(2)),
+            total_net: Number(totalNet.toFixed(2)),
+            total_paid: Number(totalPaid.toFixed(2)),
+            total_due: Number(totalDue.toFixed(2)),
+            paid_percent: totalNet > 0 ? Number(((totalPaid / totalNet) * 100).toFixed(1)) : 0,
+            unpaid_count: unpaidOrPartialCount,
+            avg_voucher_value: voucherCount > 0 ? Number((totalNet / voucherCount).toFixed(2)) : 0,
+        };
+
+        return {
+            summary,
+            registerRows,
+            itemRows,
+            supplierRows,
+            appliedFilters: {
+                from_date: fromDate,
+                to_date: toDate,
+                doc_type: docType,
+                supplier_id: supplierId ? String(supplierId) : '',
+                warehouse_id: warehouseId ? String(warehouseId) : '',
+                payment_status: paymentStatus,
+                search: String(query.search || ''),
+                view: ['register', 'items', 'suppliers'].includes(String(query.view || '')) ? String(query.view) : 'register',
+            },
+        };
+    }
+
+    router.get('/purchases/reports', (req, res) => {
+        const teamId = getTeamId(req);
+        if (!teamId) return res.redirect('/admin');
+        const report = computePurchaseReportData(teamId, req.query);
+        const team = req.currentTeam || {};
+
+        return renderInertia(req, res, 'Purchases/Reports/Index', {
+            report,
+            suppliers: store.forTeam(store.suppliers, teamId),
+            warehouses: store.forTeam(store.warehouses, teamId),
+            filters: report.appliedFilters,
+            company: {
+                name: team.name || store.siteSettings?.brand_name || 'RetailCore',
+                legal_name: team.legal_name || team.name || store.siteSettings?.brand_name || 'RetailCore',
+                address: team.address || '',
+                phone: team.phone || '',
+                email: team.email || '',
+                bin_number: team.bin_number || team.tax_id || '',
+                currency_symbol: team.currency_symbol || '৳',
+            },
+            generatedAt: store.todayStr(),
+            printToken: createReportPrintToken(req.currentUser?.id, teamId),
+        });
+    });
+
+    router.get('/purchases/reports/print', (req, res) => {
+        let resolvedUser = req.currentUser || null;
+        let resolvedTeam = req.currentTeam || null;
+
+        if (req.query.pt) {
+            const verified = verifyReportPrintToken(req.query.pt, store);
+            if (!verified) {
+                return res
+                    .status(401)
+                    .setHeader('Content-Type', 'text/html; charset=utf-8')
+                    .send(
+                        '<html><body style="font-family:sans-serif;padding:32px;text-align:center;"><h3>Print session expired</h3><p>Please close this tab, refresh Purchase Report, and click Print Report again.</p></body></html>'
+                    );
+            }
+            resolvedUser = verified.user;
+            resolvedTeam = verified.team;
+        }
+
+        const teamId = resolvedTeam?.id ? Number(resolvedTeam.id) : getTeamId(req);
+        if (!teamId || !resolvedUser) return res.redirect('/login');
+
+        const report = computePurchaseReportData(teamId, req.query);
+        const view = report.appliedFilters.view || 'register';
+        const cur = resolvedTeam?.currency_symbol || '৳';
+        const fmt = (n) => `${cur}${Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+        const viewTitles = {
+            register: 'Purchase Register Report (Voucher-Wise)',
+            items: 'Item-Wise Purchase Summary Report',
+            suppliers: 'Supplier-Wise Purchase Summary Report',
+        };
+        const title = viewTitles[view] || viewTitles.register;
+        const brandName = resolvedTeam?.legal_name || resolvedTeam?.name || store.siteSettings?.brand_name || 'Workspace';
+        const dateLabel =
+            report.appliedFilters.from_date || report.appliedFilters.to_date
+                ? `${report.appliedFilters.from_date || 'Start'} to ${report.appliedFilters.to_date || 'Today'}`
+                : 'All Dates';
+        const docLabel =
+            report.appliedFilters.doc_type === 'pv'
+                ? 'Purchase Entries (PV) Only'
+                : report.appliedFilters.doc_type === 'po'
+                  ? 'Purchase Orders (PO) Only'
+                  : 'All Purchase Documents (PV & PO)';
+
+        let tableHead = '';
+        let tableRows = '';
+        let tableFoot = '';
+
+        if (view === 'items') {
+            tableHead = `<tr>
+                <th style="width:32px;">#</th>
+                <th>Item / Size SL / Style</th>
+                <th>SKU / Barcode</th>
+                <th>Category</th>
+                <th class="num">Vouchers</th>
+                <th class="num">Total Qty</th>
+                <th class="num">Avg Cost</th>
+                <th class="num">Discount</th>
+                <th class="num">Total Cost</th>
+                <th class="num">Retail</th>
+                <th class="num">Margin</th>
+            </tr>`;
+            tableRows =
+                report.itemRows.length > 0
+                    ? report.itemRows
+                          .map(
+                              (r, idx) => `<tr>
+                <td class="num">${idx + 1}</td>
+                <td><strong>${escapePrHtml(r.name)}</strong>${r.size_style ? `<span style="color:#64748b;font-weight:400;"> / ${escapePrHtml(r.size_style)}</span>` : ''}</td>
+                <td class="mono">${escapePrHtml(r.barcode || r.sku || '—')}</td>
+                <td>${escapePrHtml(r.category_name)}</td>
+                <td class="num">${r.voucher_count}</td>
+                <td class="num">${r.total_qty} ${escapePrHtml(r.unit)}</td>
+                <td class="num">${fmt(r.avg_unit_cost)}</td>
+                <td class="num">${fmt(r.total_discount)}</td>
+                <td class="num"><strong>${fmt(r.total_cost)}</strong></td>
+                <td class="num">${fmt(r.current_retail)}</td>
+                <td class="num">${r.est_margin_percent.toFixed(1)}%</td>
+            </tr>`
+                          )
+                          .join('')
+                    : `<tr><td colspan="11" style="text-align:center;padding:24px;color:#64748b;">No purchased items matched the selected criteria.</td></tr>`;
+            const sumItemCost = report.itemRows.reduce((s, r) => s + r.total_cost, 0);
+            const sumItemDisc = report.itemRows.reduce((s, r) => s + r.total_discount, 0);
+            tableFoot = `<tr>
+                <td colspan="5"><strong>TOTAL (${report.itemRows.length} Items)</strong></td>
+                <td class="num"><strong>${report.summary.total_qty}</strong></td>
+                <td class="num">—</td>
+                <td class="num"><strong>${fmt(sumItemDisc)}</strong></td>
+                <td class="num"><strong>${fmt(sumItemCost)}</strong></td>
+                <td colspan="2"></td>
+            </tr>`;
+        } else if (view === 'suppliers') {
+            tableHead = `<tr>
+                <th style="width:32px;">#</th>
+                <th>Supplier / Vendor</th>
+                <th class="num">Vouchers</th>
+                <th class="num">Total Qty</th>
+                <th class="num">Gross Purchase</th>
+                <th class="num">Discount</th>
+                <th class="num">Net Purchase</th>
+                <th class="num">Total Paid</th>
+                <th class="num">Balance Due</th>
+                <th class="num">Share</th>
+            </tr>`;
+            tableRows =
+                report.supplierRows.length > 0
+                    ? report.supplierRows
+                          .map(
+                              (r, idx) => `<tr>
+                <td class="num">${idx + 1}</td>
+                <td><strong>${escapePrHtml(r.supplier_name)}</strong>${r.phone ? `<div style="font-size:10px;color:#64748b;">${escapePrHtml(r.phone)}</div>` : ''}</td>
+                <td class="num">${r.voucher_count}</td>
+                <td class="num">${r.total_qty}</td>
+                <td class="num">${fmt(r.gross_purchase)}</td>
+                <td class="num">${fmt(r.total_discount)}</td>
+                <td class="num"><strong>${fmt(r.net_purchase)}</strong></td>
+                <td class="num">${fmt(r.total_paid)}</td>
+                <td class="num"><strong>${fmt(r.total_due)}</strong></td>
+                <td class="num">${r.share_percent.toFixed(1)}%</td>
+            </tr>`
+                          )
+                          .join('')
+                    : `<tr><td colspan="10" style="text-align:center;padding:24px;color:#64748b;">No supplier purchase records matched the selected criteria.</td></tr>`;
+            tableFoot = `<tr>
+                <td colspan="2"><strong>TOTAL (${report.supplierRows.length} Suppliers)</strong></td>
+                <td class="num"><strong>${report.summary.voucher_count}</strong></td>
+                <td class="num"><strong>${report.summary.total_qty}</strong></td>
+                <td class="num"><strong>${fmt(report.summary.total_gross)}</strong></td>
+                <td class="num"><strong>${fmt(report.summary.total_discount)}</strong></td>
+                <td class="num"><strong>${fmt(report.summary.total_net)}</strong></td>
+                <td class="num"><strong>${fmt(report.summary.total_paid)}</strong></td>
+                <td class="num"><strong>${fmt(report.summary.total_due)}</strong></td>
+                <td class="num"><strong>100%</strong></td>
+            </tr>`;
+        } else {
+            tableHead = `<tr>
+                <th style="width:28px;">#</th>
+                <th>Date</th>
+                <th>Ref No.</th>
+                <th>Type</th>
+                <th>Supplier &amp; Challan</th>
+                <th>Warehouse</th>
+                <th class="num">Qty</th>
+                <th class="num">Subtotal</th>
+                <th class="num">Discount</th>
+                <th class="num">Charges</th>
+                <th class="num">Net Total</th>
+                <th class="num">Paid</th>
+                <th class="num">Due</th>
+                <th>Pay Status</th>
+            </tr>`;
+            tableRows =
+                report.registerRows.length > 0
+                    ? report.registerRows
+                          .map(
+                              (r, idx) => `<tr>
+                <td class="num">${idx + 1}</td>
+                <td class="mono">${escapePrHtml(r.date)}</td>
+                <td class="mono"><strong>${escapePrHtml(r.reference_no)}</strong></td>
+                <td>${escapePrHtml(r.doc_type)}</td>
+                <td><strong>${escapePrHtml(r.supplier_name)}</strong>${r.challan_no ? `<div style="font-size:10px;color:#64748b;">Challan: ${escapePrHtml(r.challan_no)}</div>` : ''}</td>
+                <td>${escapePrHtml(r.warehouse_name)}</td>
+                <td class="num">${r.total_qty}</td>
+                <td class="num">${fmt(r.subtotal)}</td>
+                <td class="num">${fmt(r.discount)}</td>
+                <td class="num">${fmt(r.charges)}</td>
+                <td class="num"><strong>${fmt(r.net_total)}</strong></td>
+                <td class="num">${fmt(r.paid_amount)}</td>
+                <td class="num">${fmt(r.due_amount)}</td>
+                <td style="text-transform:uppercase;font-size:10px;font-weight:700;">${escapePrHtml(r.payment_status)}</td>
+            </tr>`
+                          )
+                          .join('')
+                    : `<tr><td colspan="14" style="text-align:center;padding:24px;color:#64748b;">No purchase vouchers matched the selected criteria.</td></tr>`;
+            tableFoot = `<tr>
+                <td colspan="6"><strong>GRAND TOTAL (${report.summary.voucher_count} Vouchers)</strong></td>
+                <td class="num"><strong>${report.summary.total_qty}</strong></td>
+                <td class="num"><strong>${fmt(report.summary.total_gross)}</strong></td>
+                <td class="num"><strong>${fmt(report.summary.total_discount)}</strong></td>
+                <td class="num"><strong>${fmt(report.summary.total_charges)}</strong></td>
+                <td class="num"><strong>${fmt(report.summary.total_net)}</strong></td>
+                <td class="num"><strong>${fmt(report.summary.total_paid)}</strong></td>
+                <td class="num"><strong>${fmt(report.summary.total_due)}</strong></td>
+                <td></td>
+            </tr>`;
+        }
+
+        const html = `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>${escapePrHtml(title)} — ${escapePrHtml(brandName)}</title>
+<style>
+  @page { size: A4 landscape; margin: 10mm; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: system-ui, -apple-system, 'Segoe UI', Arial, sans-serif; color: #0f172a; background: #f1f5f9; font-size: 11px; line-height: 1.4; }
+  .toolbar { position: sticky; top: 0; z-index: 50; background: #0f172a; color: #fff; padding: 12px 24px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .btn-print { background: #4f46e5; color: #fff; border: none; padding: 8px 18px; border-radius: 8px; font-weight: 700; font-size: 12px; cursor: pointer; }
+  .btn-close { background: #334155; color: #fff; border: none; padding: 8px 14px; border-radius: 8px; font-weight: 600; font-size: 12px; cursor: pointer; }
+  .sheet { max-width: 1120px; margin: 20px auto; background: #fff; padding: 28px 32px; border: 1px solid #e2e8f0; border-radius: 8px; }
+  .letterhead { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #0f172a; padding-bottom: 14px; margin-bottom: 16px; }
+  .company-name { font-size: 18px; font-weight: 800; color: #0f172a; }
+  .company-meta { font-size: 11px; color: #475569; margin-top: 3px; }
+  .report-title { font-size: 15px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.04em; text-align: right; }
+  .report-meta { font-size: 11px; color: #475569; text-align: right; margin-top: 4px; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); border: 1px solid #cbd5e1; margin-bottom: 18px; }
+  .kpi-cell { padding: 10px 14px; border-right: 1px solid #cbd5e1; }
+  .kpi-cell:last-child { border-right: none; }
+  .kpi-label { font-size: 10px; font-weight: 700; text-transform: uppercase; color: #64748b; }
+  .kpi-value { font-size: 15px; font-weight: 800; font-family: monospace; margin-top: 3px; color: #0f172a; }
+  .kpi-sub { font-size: 10px; color: #64748b; margin-top: 2px; }
+  table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+  th, td { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: left; vertical-align: top; }
+  th { background: #f8fafc; font-size: 10px; text-transform: uppercase; font-weight: 700; color: #334155; }
+  tfoot td { background: #f1f5f9; border-top: 2px solid #0f172a; }
+  .num { text-align: right; font-family: monospace; white-space: nowrap; }
+  .mono { font-family: monospace; white-space: nowrap; }
+  .signatures { display: grid; grid-template-columns: repeat(3, 1fr); gap: 40px; margin-top: 42px; text-align: center; font-size: 11px; color: #475569; }
+  .sig-line { border-top: 1px solid #64748b; padding-top: 6px; }
+  @media print {
+    body { background: #fff; }
+    .no-print { display: none !important; }
+    .sheet { max-width: none; margin: 0; padding: 0; border: none; border-radius: 0; }
+  }
+</style>
+</head>
+<body>
+  <div class="toolbar no-print">
+    <div><strong>${escapePrHtml(title)}</strong> · ${escapePrHtml(dateLabel)}</div>
+    <div style="display:flex;gap:8px;">
+      <button type="button" class="btn-print" onclick="window.print()">Print / Save PDF</button>
+      <button type="button" class="btn-close" onclick="window.close()">Close</button>
+    </div>
+  </div>
+  <div class="sheet">
+    <div class="letterhead">
+      <div>
+        <div class="company-name">${escapePrHtml(brandName)}</div>
+        <div class="company-meta">${escapePrHtml([resolvedTeam?.address, resolvedTeam?.phone, resolvedTeam?.email].filter(Boolean).join(' · ') || 'Procurement & Inventory Management')}</div>
+        ${resolvedTeam?.bin_number || resolvedTeam?.tax_id ? `<div class="company-meta">BIN / VAT Reg: ${escapePrHtml(resolvedTeam.bin_number || resolvedTeam.tax_id)}</div>` : ''}
+      </div>
+      <div>
+        <div class="report-title">${escapePrHtml(title)}</div>
+        <div class="report-meta">Period: <strong>${escapePrHtml(dateLabel)}</strong> · ${escapePrHtml(docLabel)}</div>
+        <div class="report-meta">Generated: ${escapePrHtml(store.todayStr())}</div>
+      </div>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="kpi-cell">
+        <div class="kpi-label">Net Purchase Total</div>
+        <div class="kpi-value">${fmt(report.summary.total_net)}</div>
+        <div class="kpi-sub">${report.summary.voucher_count} vouchers (${report.summary.pv_count} PV · ${report.summary.po_count} PO)</div>
+      </div>
+      <div class="kpi-cell">
+        <div class="kpi-label">Total Paid</div>
+        <div class="kpi-value">${fmt(report.summary.total_paid)}</div>
+        <div class="kpi-sub">${report.summary.paid_percent.toFixed(1)}% settled</div>
+      </div>
+      <div class="kpi-cell">
+        <div class="kpi-label">Balance Due Payable</div>
+        <div class="kpi-value">${fmt(report.summary.total_due)}</div>
+        <div class="kpi-sub">${report.summary.unpaid_count} unpaid / partial</div>
+      </div>
+      <div class="kpi-cell">
+        <div class="kpi-label">Total Purchased Units</div>
+        <div class="kpi-value">${report.summary.total_qty.toLocaleString()}</div>
+        <div class="kpi-sub">${report.summary.unique_items} items · ${report.summary.unique_suppliers} suppliers</div>
+      </div>
+    </div>
+
+    <table>
+      <thead>${tableHead}</thead>
+      <tbody>${tableRows}</tbody>
+      <tfoot>${tableFoot}</tfoot>
+    </table>
+
+    <div class="signatures">
+      <div class="sig-line">Prepared By</div>
+      <div class="sig-line">Checked &amp; Verified By</div>
+      <div class="sig-line">Authorized Signatory</div>
+    </div>
+  </div>
+  <script>
+    setTimeout(function () { window.print(); }, 250);
+  </script>
+</body>
+</html>`;
+
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        return res.send(html);
+    });
+
+    router.get(['/purchases/create', '/purchases/orders/new'], (req, res) => {
         const teamId = getTeamId(req);
         if (!teamId) return res.redirect('/admin');
         const teamWarehouses = store.forTeam(store.warehouses, teamId);
         const defWh = teamWarehouses.find((w) => w.is_default) || teamWarehouses[0] || null;
+        const teamSuppliers = store.forTeam(store.suppliers, teamId);
+        const teamPOs = store.forTeam(store.purchaseOrders, teamId);
+
+        const enrichedSuppliers = teamSuppliers
+            .filter((s) => s.is_active !== false)
+            .map((s) => {
+                const pos = teamPOs.filter((po) => po.supplier_id === s.id && isPurchaseCommitted(po));
+                const payable = pos.reduce((sum, po) => sum + Number(po.due_amount || 0), 0) + Number(s.opening_balance || 0);
+                return {
+                    ...s,
+                    contact_name: s.contact_name || s.contact_person || '',
+                    payable_balance: Number(payable.toFixed(2)),
+                    orders_count: pos.length,
+                };
+            });
+
+        // Compute real pending on-order quantities per product from active/unreceived POs
+        const onOrderByProduct = {};
+        teamPOs.forEach((po) => {
+            if (['cancelled', 'closed', 'received'].includes(String(po.status || '').toLowerCase())) return;
+            (po.items || []).forEach((it) => {
+                const pendingQty = Math.max(0, Number(it.quantity || 0) - Number(it.received_quantity || 0));
+                if (pendingQty > 0) {
+                    const pid = String(it.product_id);
+                    onOrderByProduct[pid] = (onOrderByProduct[pid] || 0) + pendingQty;
+                }
+            });
+        });
+
+        const nextPoNumber = `PO-${new Date().getFullYear()}-${String(teamPOs.length + 1).padStart(4, '0')}`;
+        const taxRule = store.getTeamTaxRule(teamId);
+        const team = req.currentTeam || {};
+
         return renderInertia(req, res, 'Purchases/Create', {
-            suppliers: store.forTeam(store.suppliers, teamId),
+            suppliers: enrichedSuppliers,
             warehouses: teamWarehouses,
             products: store.forTeam(store.products, teamId).map(store.hydrateProduct),
+            categories: store.forTeam(store.categories, teamId),
+            brands: store.forTeam(store.brands, teamId),
             financialAccounts: store.forTeam(store.financialAccounts, teamId),
             defaultWarehouseId: defWh?.id || null,
             todayDate: store.todayStr(),
+            nextPoNumber,
+            onOrderByProduct,
+            taxComplianceRule: taxRule,
+            company: {
+                name: team.name || store.siteSettings?.brand_name || 'RetailCore',
+                legal_name: team.legal_name || team.name || store.siteSettings?.brand_name || 'RetailCore',
+                address: team.address || '',
+                phone: team.phone || '',
+                email: team.email || '',
+                bin_number: team.bin_number || team.tax_id || '',
+                currency_symbol: team.currency_symbol || '৳',
+            },
         });
+    });
+
+    router.get(['/purchases/invoices/create', '/purchases/invoices/new', '/purchase/invoices/create', '/purchase/new'], (req, res) => {
+        const teamId = getTeamId(req);
+        if (!teamId) return res.redirect('/admin');
+        const teamWarehouses = store.forTeam(store.warehouses, teamId);
+        const defWh = teamWarehouses.find((w) => w.is_default) || teamWarehouses[0] || null;
+        const teamSuppliers = store.forTeam(store.suppliers, teamId);
+        const teamPOs = store.forTeam(store.purchaseOrders, teamId);
+
+        const enrichedSuppliers = teamSuppliers
+            .filter((s) => s.is_active !== false)
+            .map((s) => {
+                const pos = teamPOs.filter((po) => po.supplier_id === s.id && isPurchaseCommitted(po));
+                const payable = pos.reduce((sum, po) => sum + Number(po.due_amount || 0), 0) + Number(s.opening_balance || 0);
+                return {
+                    ...s,
+                    supplier_code: s.supplier_code || s.short_name || `SUP-${String(s.id).padStart(4, '0')}`,
+                    contact_name: s.contact_name || s.contact_person || '',
+                    payable_balance: Number(payable.toFixed(2)),
+                    orders_count: pos.length,
+                };
+            });
+
+        // Importable Purchase Orders (active/pending POs that are not purchase invoices themselves)
+        const importablePOs = teamPOs
+            .filter((po) => po.document_type !== 'purchase_invoice' && !['cancelled', 'closed'].includes(String(po.status || '').toLowerCase()))
+            .map((po) => store.hydratePurchaseOrder(po))
+            .reverse();
+
+        const invoiceCount = teamPOs.filter((po) => po.document_type === 'purchase_invoice' || String(po.order_number || '').startsWith('PV-')).length;
+        const nextVoucherNo = `PV-${new Date().getFullYear()}-${String(invoiceCount + 1).padStart(4, '0')}`;
+        const taxRule = store.getTeamTaxRule(teamId);
+        const team = req.currentTeam || {};
+        const today = store.todayStr();
+        const dueDateObj = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+        const defaultDueDate = dueDateObj.toISOString().slice(0, 10);
+
+        return renderInertia(req, res, 'Purchases/InvoiceCreate', {
+            suppliers: enrichedSuppliers,
+            warehouses: teamWarehouses,
+            products: store.forTeam(store.products, teamId).map(store.hydrateProduct),
+            categories: store.forTeam(store.categories, teamId),
+            brands: store.forTeam(store.brands, teamId),
+            purchaseOrders: importablePOs,
+            financialAccounts: store.forTeam(store.financialAccounts, teamId),
+            defaultWarehouseId: defWh?.id || null,
+            todayDate: today,
+            defaultDueDate,
+            nextVoucherNo,
+            taxComplianceRule: taxRule,
+            company: {
+                name: team.name || store.siteSettings?.brand_name || 'RetailCore',
+                legal_name: team.legal_name || team.name || store.siteSettings?.brand_name || 'RetailCore',
+                address: team.address || '',
+                phone: team.phone || '',
+                email: team.email || '',
+                bin_number: team.bin_number || team.tax_id || '',
+                logo_url: team.logo_url || null,
+                invoice_footer: team.invoice_footer || '',
+                currency_symbol: team.currency_symbol || '৳',
+            },
+            printToken: createReportPrintToken(req.currentUser?.id, teamId),
+        });
+    });
+
+    router.post('/purchases/invoices', (req, res) => {
+        const isJson = !req.headers['x-inertia'] && String(req.headers.accept || '').toLowerCase().includes('application/json');
+        const teamId = getTeamId(req);
+        if (!teamId) {
+            if (isJson) return res.status(403).json({ message: 'No active workspace.' });
+            return inertiaRedirect(req, res, '/admin', { error: 'No active workspace.' });
+        }
+
+        const items = Array.isArray(req.body.items) ? req.body.items : [];
+        if (items.length === 0) {
+            if (isJson) return res.status(422).json({ message: 'Please add at least one product item to the purchase invoice.' });
+            return inertiaRedirect(req, res, '/purchases/invoices/create', { error: 'Please add at least one product item.' });
+        }
+
+        const supplier = req.body.supplier_id ? store.getSupplier(req.body.supplier_id, teamId) : null;
+        if (!supplier) {
+            if (isJson) return res.status(422).json({ message: 'Please select a valid supplier.' });
+            return inertiaRedirect(req, res, '/purchases/invoices/create', { error: 'Please select a valid supplier.' });
+        }
+
+        const challanNo = String(req.body.supplier_invoice_number || '').trim();
+        if (!challanNo) {
+            if (isJson) return res.status(422).json({ message: 'Supplier Challan / Invoice number is required.' });
+            return inertiaRedirect(req, res, '/purchases/invoices/create', { error: 'Supplier Challan / Invoice number is required.' });
+        }
+
+        const teamWarehouses = store.forTeam(store.warehouses, teamId);
+        const targetWh = req.body.warehouse_id ? store.getWarehouse(req.body.warehouse_id, teamId) : teamWarehouses[0] || null;
+        const warehouseId = targetWh?.id || null;
+        if (!warehouseId) {
+            if (isJson) return res.status(422).json({ message: 'Please select a receiving warehouse.' });
+            return inertiaRedirect(req, res, '/purchases/invoices/create', { error: 'Please select a receiving warehouse.' });
+        }
+
+        const teamPOs = store.forTeam(store.purchaseOrders, teamId);
+        const postImmediately = Boolean(req.body.post_immediately);
+        const invoiceDate = req.body.invoice_date || store.todayStr();
+        const dueDate = req.body.due_date || '';
+        const purchaseType = String(req.body.purchase_type || 'DIRECT').toUpperCase() === 'AGAINST_PO' ? 'AGAINST_PO' : 'DIRECT';
+        const linkedPo = req.body.purchase_order_id
+            ? teamPOs.find((po) => Number(po.id) === Number(req.body.purchase_order_id))
+            : null;
+
+        const taxRule = store.getTeamTaxRule(teamId);
+        let grossSubtotal = 0;
+        let totalDiscount = 0;
+
+        const invoiceItems = items.map((it) => {
+            const p = store.getProduct(it.product_id, teamId);
+            const qty = Math.max(0.001, Number(it.quantity || 1));
+            const cost = Math.max(0, Number(it.unit_cost ?? p?.cost_price ?? 0));
+            const discount = Math.max(0, Number(it.discount || 0));
+            // Save VAT % in DB for future Product Sales, but NEVER calculate/add VAT to vendor purchase cost
+            const taxPercent = Math.max(
+                0,
+                Math.min(100, Number(it.tax_percent ?? it.tax_rate ?? p?.tax_rate ?? taxRule.tax_rate ?? 0))
+            );
+            const sellingPrice = Math.max(0, Number(it.selling_price ?? p?.selling_price ?? 0));
+            const grossLine = qty * cost;
+            const lineTotal = Math.max(0, Number((grossLine - discount).toFixed(2)));
+            const gpPercent = sellingPrice > 0 ? Number((((sellingPrice - cost) / sellingPrice) * 100).toFixed(2)) : 0;
+
+            grossSubtotal += grossLine;
+            totalDiscount += discount;
+
+            return {
+                id: store.genId(),
+                product_id: p ? p.id : Number(it.product_id),
+                quantity: qty,
+                received_quantity: 0,
+                unit: String(it.unit || p?.unit || 'PCS').trim(),
+                unit_cost: cost,
+                discount,
+                tax_amount: 0,
+                tax_percent: taxPercent,
+                total_cost: lineTotal,
+                line_total: lineTotal,
+                unit_selling_price: sellingPrice,
+                gp_percent: gpPercent,
+                batch_number: it.batch_number || challanNo,
+            };
+        });
+
+        grossSubtotal = Number(grossSubtotal.toFixed(2));
+        totalDiscount = Number(totalDiscount.toFixed(2));
+        const shippingCost = Math.max(0, Number(req.body.shipping_cost || 0));
+        const otherCost = Math.max(0, Number(req.body.other_cost || 0));
+        const grandTotal = Math.max(0, Number((grossSubtotal - totalDiscount + shippingCost + otherCost).toFixed(2)));
+
+        const paymentMethod = String(req.body.payment_method || 'CREDIT').toUpperCase();
+        const paid = Math.min(grandTotal, Math.max(0, Number(req.body.amount_paid || 0)));
+        const due = Math.max(0, Number((grandTotal - paid).toFixed(2)));
+        const previousDue = computeSupplierPreviousDue(store, teamId, supplier.id, null);
+        const presentOutstandingDue = Number((previousDue + due).toFixed(2));
+
+        const invoiceCount = teamPOs.filter((po) => po.document_type === 'purchase_invoice' || String(po.order_number || '').startsWith('PV-')).length;
+        const voucherNo = String(req.body.voucher_no || '').trim() || `PV-${new Date().getFullYear()}-${String(invoiceCount + 1).padStart(4, '0')}`;
+
+        const paymentDetails = {
+            method: paymentMethod,
+            bank_name: String(req.body.bank_name || '').trim(),
+            bank_account_no: String(req.body.bank_account_no || '').trim(),
+            card_last4: String(req.body.card_last4 || '').trim(),
+            mfs_provider: String(req.body.mfs_provider || '').trim(),
+            mfs_trx_id: String(req.body.mfs_trx_id || '').trim(),
+        };
+
+        // Purchase Entry Vouchers ALWAYS wait for Approval before updating Warehouse Stock, Product DB, or Supplier Ledger
+        const isSubmittedForApproval = postImmediately;
+
+        const newInvoice = {
+            id: store.genId(),
+            team_id: teamId,
+            document_type: 'purchase_invoice',
+            purchase_type: purchaseType,
+            order_number: voucherNo,
+            po_number: voucherNo,
+            voucher_no: voucherNo,
+            supplier_invoice_number: challanNo,
+            supplier_ref: challanNo,
+            source_po_id: linkedPo?.id || null,
+            source_po_number: linkedPo?.order_number || '',
+            grn_reference: String(req.body.grn_reference || '').trim(),
+            supplier_id: supplier.id,
+            warehouse_id: warehouseId,
+            financial_account_id: req.body.financial_account_id ? Number(req.body.financial_account_id) : null,
+            order_date: invoiceDate,
+            ordered_at: store.nowIso(),
+            expected_date: dueDate || invoiceDate,
+            due_date: dueDate,
+            status: isSubmittedForApproval ? 'pending_approval' : 'draft',
+            invoice_status: isSubmittedForApproval ? 'PENDING_APPROVAL' : 'DRAFT',
+            approval_status: isSubmittedForApproval ? 'pending' : 'draft',
+            stock_committed: false,
+            submitted_by: req.currentUser?.id || 2,
+            submitted_by_name: req.currentUser?.name || 'Operator',
+            submitted_at: isSubmittedForApproval ? store.nowIso() : null,
+            approved_by: null,
+            approved_by_name: null,
+            approved_at: null,
+            rejected_by: null,
+            rejected_by_name: null,
+            rejected_at: null,
+            rejection_reason: '',
+            payment_method: paymentMethod,
+            payment_details: paymentDetails,
+            payment_status: due <= 0 ? 'paid' : paid > 0 ? 'partial' : 'unpaid',
+            subtotal: grossSubtotal,
+            discount_amount: totalDiscount,
+            tax_amount: 0,
+            shipping_cost: shippingCost,
+            other_cost: otherCost,
+            total_amount: grandTotal,
+            paid_amount: paid,
+            due_amount: due,
+            previous_due: previousDue,
+            present_outstanding_due: presentOutstandingDue,
+            notes: String(req.body.notes || '').trim(),
+            items: invoiceItems,
+            created_at: store.nowIso(),
+        };
+        store.purchaseOrders.push(newInvoice);
+
+        // NOTE: Do NOT update warehouse stock, product master prices/VAT, linked PO, or financial accounts here.
+        // All database & stock updates execute exclusively inside POST /purchases/:order/approve.
+        store.persist();
+
+        const updatedNextVoucher = `PV-${new Date().getFullYear()}-${String(invoiceCount + 2).padStart(4, '0')}`;
+        const successMsg = isSubmittedForApproval
+            ? `Purchase Entry ${voucherNo} submitted for Approval. Warehouse stock & database will update only after approval.`
+            : `Purchase Entry ${voucherNo} saved as Draft (stock not updated until approved).`;
+
+        if (isJson) {
+            return res.status(201).json({
+                invoice: store.hydratePurchaseOrder(newInvoice),
+                nextVoucherNo: updatedNextVoucher,
+                message: successMsg,
+            });
+        }
+        return inertiaRedirect(req, res, '/purchases', { success: successMsg });
     });
 
     router.post('/purchases', (req, res) => {
@@ -820,9 +1995,14 @@ export function createSalesAndProcurementRouter(store, inertia) {
         if (!teamId) return inertiaRedirect(req, res, '/admin', { error: 'No active workspace.' });
 
         const items = Array.isArray(req.body.items) ? req.body.items : [];
+        if (items.length === 0) {
+            return inertiaRedirect(req, res, '/purchases/create', { error: 'Please add at least one product to the Purchase Order.' });
+        }
+
         const teamWarehouses = store.forTeam(store.warehouses, teamId);
         const teamSuppliers = store.forTeam(store.suppliers, teamId);
         const teamPOs = store.forTeam(store.purchaseOrders, teamId);
+        const taxRule = store.getTeamTaxRule(teamId);
 
         const targetWh = req.body.warehouse_id ? store.getWarehouse(req.body.warehouse_id, teamId) : teamWarehouses[0] || null;
         const warehouseId = targetWh?.id || null;
@@ -841,7 +2021,7 @@ export function createSalesAndProcurementRouter(store, inertia) {
                 phone: String(req.body.new_vendor_phone || '').trim(),
                 address: String(req.body.new_vendor_address || '').trim(),
                 tax_number: String(req.body.new_vendor_tax_number || '').trim(),
-                payment_terms: 'Net 30',
+                payment_terms: req.body.payment_terms || 'NET_30',
                 opening_balance: 0,
                 is_active: true,
             };
@@ -852,28 +2032,70 @@ export function createSalesAndProcurementRouter(store, inertia) {
             supplierId = existingSup?.id || null;
         }
 
-        let subtotal = 0;
+        if (!supplierId) {
+            return inertiaRedirect(req, res, '/purchases/create', { error: 'Please select or create a Supplier.' });
+        }
+
+        let grossSubtotal = 0;
+        let totalLineDiscount = 0;
+        let totalTax = 0;
+
         const poItems = items.map((it) => {
             const p = store.getProduct(it.product_id, teamId);
-            const qty = Number(it.quantity ?? it.quantity_ordered ?? 1);
-            const cost = Number(it.unit_cost ?? p?.cost_price ?? 0);
-            const total = qty * cost;
-            subtotal += total;
+            const qty = Math.max(0.001, Number(it.quantity ?? it.quantity_ordered ?? 1));
+            const cost = Math.max(0, Number(it.unit_cost ?? p?.cost_price ?? 0));
+            const discount = Math.max(0, Number(it.discount ?? it.discount_amount ?? 0));
+            const taxPercent = Math.max(0, Number(it.tax_percent ?? it.tax_rate ?? taxRule.tax_rate ?? 0));
+            const grossLine = qty * cost;
+            const netTaxable = Math.max(0, grossLine - discount);
+            const lineTax = 0;
+            const lineTotal = Number(netTaxable.toFixed(2));
+            const unitSellingPrice = Math.max(0, Number(it.unit_selling_price ?? p?.selling_price ?? 0));
+            const gpPercent = unitSellingPrice > 0 ? Number((((unitSellingPrice - cost) / unitSellingPrice) * 100).toFixed(2)) : 0;
+            const inclusiveSellingPrice = Number((unitSellingPrice * (1 + taxPercent / 100)).toFixed(2));
+
+            grossSubtotal += grossLine;
+            totalLineDiscount += discount;
+            totalTax += lineTax;
+
             return {
                 id: store.genId(),
                 product_id: p ? p.id : Number(it.product_id),
                 quantity: qty,
                 received_quantity: 0,
+                unit: String(it.unit || p?.unit || 'PCS').trim(),
                 unit_cost: cost,
-                total_cost: total,
+                discount,
+                tax_percent: taxPercent,
+                tax_amount: lineTax,
+                total_cost: lineTotal,
+                line_total: lineTotal,
+                unit_selling_price: unitSellingPrice,
+                gp_percent: gpPercent,
+                inclusive_selling_price: inclusiveSellingPrice,
+                item_note: String(it.item_note || '').trim(),
                 batch_number: it.batch_number || 'BATCH-NEW',
             };
         });
-        const total = subtotal;
-        const paid = Math.min(total, Math.max(0, Number(req.body.paid_amount || 0)));
-        const due = Math.max(0, total - paid);
-        const orderNumber = `PO-${new Date().getFullYear()}-${String(teamPOs.length + 1).padStart(3, '0')}`;
+
+        grossSubtotal = Number(grossSubtotal.toFixed(2));
+        totalLineDiscount = Number(totalLineDiscount.toFixed(2));
+        totalTax = Number(totalTax.toFixed(2));
+        const shippingCost = Math.max(0, Number(req.body.shipping_cost || 0));
+        const otherCost = Math.max(0, Number(req.body.other_cost || 0));
+        const headerDiscount = Math.max(0, Number(req.body.header_discount || 0));
+        const netTaxableSubtotal = Math.max(0, grossSubtotal - totalLineDiscount);
+        const total = Math.max(0, Number((netTaxableSubtotal + shippingCost + otherCost - headerDiscount).toFixed(2)));
+
+        const rawStatus = String(req.body.status || 'ordered').trim().toLowerCase();
+        const poStatus = rawStatus === 'draft' ? 'draft' : 'ordered';
+
+        const paid = poStatus === 'draft' ? 0 : Math.min(total, Math.max(0, Number(req.body.paid_amount || 0)));
+        const due = Math.max(0, Number((total - paid).toFixed(2)));
+        const customPoNum = String(req.body.po_number || '').trim();
+        const orderNumber = customPoNum || `PO-${new Date().getFullYear()}-${String(teamPOs.length + 1).padStart(4, '0')}`;
         const orderDate = req.body.order_date || store.todayStr();
+
         const newPo = {
             id: store.genId(),
             team_id: teamId,
@@ -883,20 +2105,40 @@ export function createSalesAndProcurementRouter(store, inertia) {
             warehouse_id: warehouseId,
             order_date: orderDate,
             ordered_at: store.nowIso(),
-            expected_date: req.body.expected_date || req.body.expected_delivery_date || store.todayStr(),
-            status: 'ordered',
+            expected_date: req.body.expected_date || req.body.expected_delivery_date || '',
+            payment_terms: String(req.body.payment_terms || 'NET_30').trim(),
+            supplier_ref: String(req.body.supplier_ref || '').trim(),
+            status: poStatus,
             payment_status: due <= 0 ? 'paid' : paid > 0 ? 'partial' : 'unpaid',
-            subtotal,
+            subtotal: grossSubtotal,
+            line_discount_total: totalLineDiscount,
+            header_discount: headerDiscount,
+            discount_amount: Number((totalLineDiscount + headerDiscount).toFixed(2)),
             tax_amount: 0,
-            discount_amount: 0,
+            shipping_cost: shippingCost,
+            other_cost: otherCost,
             total_amount: total,
             paid_amount: paid,
             due_amount: due,
-            notes: req.body.notes || '',
+            notes: String(req.body.notes || '').trim(),
             items: poItems,
             created_at: store.nowIso(),
         };
         store.purchaseOrders.push(newPo);
+
+        // Persist each item's Sales VAT % onto the Product in DB for Product Sales & Govt VAT reporting
+        poItems.forEach((it) => {
+            const prod = store.getProduct(it.product_id, teamId);
+            if (!prod) return;
+            const nextSell = it.unit_selling_price > 0 ? it.unit_selling_price : Number(prod.selling_price ?? prod.unit_price ?? 0);
+            const nextTaxType = prod.tax_type || taxRule.tax_type || 'exclusive';
+            const vatCalc = store.computeProductVat(nextSell, it.tax_percent, nextTaxType);
+            prod.tax_rate = it.tax_percent;
+            prod.tax_type = nextTaxType;
+            prod.vat_amount = vatCalc.vat_amount;
+            prod.net_price_excl_vat = vatCalc.net_price_excl_vat;
+            prod.gross_price_incl_vat = vatCalc.gross_price_incl_vat;
+        });
 
         if (paid > 0 && supplierId) {
             const teamAccounts = store.forTeam(store.financialAccounts, teamId);
@@ -920,7 +2162,8 @@ export function createSalesAndProcurementRouter(store, inertia) {
             });
         }
         store.persist();
-        return inertiaRedirect(req, res, '/purchases', { success: `Purchase Order ${orderNumber} created.` });
+        const statusMsg = poStatus === 'draft' ? 'saved as draft' : 'submitted';
+        return inertiaRedirect(req, res, '/purchases', { success: `Purchase Order ${orderNumber} ${statusMsg}.` });
     });
 
     router.get('/purchases/:order/edit', (req, res) => {
@@ -932,6 +2175,7 @@ export function createSalesAndProcurementRouter(store, inertia) {
             suppliers: store.forTeam(store.suppliers, teamId),
             warehouses: store.forTeam(store.warehouses, teamId),
             products: store.forTeam(store.products, teamId).map(store.hydrateProduct),
+            printToken: createReportPrintToken(req.currentUser?.id, teamId),
         });
     });
 
@@ -942,17 +2186,227 @@ export function createSalesAndProcurementRouter(store, inertia) {
         return inertiaRedirect(req, res, '/purchases', { success: 'Purchase Order updated.' });
     });
 
+    router.post('/purchases/:order/approve', (req, res) => {
+        const isJson = !req.headers['x-inertia'] && String(req.headers.accept || '').toLowerCase().includes('application/json');
+        const teamId = getTeamId(req);
+        if (!teamId) {
+            if (isJson) return res.status(403).json({ message: 'No active workspace.' });
+            return inertiaRedirect(req, res, '/admin', { error: 'No active workspace.' });
+        }
+
+        const po = store.purchaseOrders.find((x) => x.id === Number(req.params.order) && Number(x.team_id) === teamId);
+        if (!po) {
+            if (isJson) return res.status(404).json({ message: 'Purchase voucher not found.' });
+            return inertiaRedirect(req, res, '/purchases', { error: 'Purchase voucher not found.' });
+        }
+
+        const curStatus = String(po.status || '').toLowerCase();
+        if (po.stock_committed === true || curStatus === 'received' || curStatus === 'cancelled' || curStatus === 'rejected') {
+            const msg = `Voucher ${po.order_number} cannot be approved in its current state (${po.status}).`;
+            if (isJson) return res.status(422).json({ message: msg });
+            return inertiaRedirect(req, res, '/purchases', { error: msg });
+        }
+
+        const taxRule = store.getTeamTaxRule(teamId);
+        const voucherNo = po.voucher_no || po.order_number || `PV-${po.id}`;
+        const challanNo = po.supplier_invoice_number || po.supplier_ref || voucherNo;
+        const warehouseId = po.warehouse_id;
+        const invoiceItems = Array.isArray(po.items) ? po.items : [];
+
+        // Recompute authoritative Supplier Previous Due & Present Outstanding Payable at Approval time
+        const previousDue = computeSupplierPreviousDue(store, teamId, po.supplier_id, po);
+        const dueAmt = Math.max(0, Number(po.due_amount || 0));
+        po.previous_due = previousDue;
+        po.present_outstanding_due = Number((previousDue + dueAmt).toFixed(2));
+
+        // 1. Commit physical stock to Warehouse & save product master Cost/Selling/VAT to DB
+        invoiceItems.forEach((it) => {
+            const qty = Math.max(0, Number(it.quantity || 0));
+            const qtyToAdd = Math.max(0, qty - Number(it.received_quantity || 0));
+            if (warehouseId && qtyToAdd > 0) {
+                it.received_quantity = qty;
+                store.addWarehouseStock(
+                    it.product_id,
+                    warehouseId,
+                    qtyToAdd,
+                    Number(it.unit_cost || 0),
+                    `Approved Purchase Entry ${voucherNo} (Challan: ${challanNo})`,
+                    'purchase_invoice',
+                    po.id,
+                    req.currentUser?.id || 2,
+                    teamId
+                );
+            }
+
+            const prod = store.getProduct(it.product_id, teamId);
+            if (prod) {
+                if (Number(it.unit_cost || 0) > 0) prod.cost_price = Number(it.unit_cost);
+                const nextSell =
+                    Number(it.unit_selling_price || 0) > 0
+                        ? Number(it.unit_selling_price)
+                        : Number(prod.selling_price ?? prod.unit_price ?? 0);
+                if (Number(it.unit_selling_price || 0) > 0) {
+                    prod.selling_price = nextSell;
+                    prod.unit_price = nextSell;
+                }
+                const nextTaxRate = Math.max(0, Number(it.tax_percent ?? prod.tax_rate ?? taxRule.tax_rate ?? 0));
+                const nextTaxType = prod.tax_type || taxRule.tax_type || 'exclusive';
+                const vatCalc = store.computeProductVat(nextSell, nextTaxRate, nextTaxType);
+                prod.tax_rate = nextTaxRate;
+                prod.tax_type = nextTaxType;
+                prod.vat_amount = vatCalc.vat_amount;
+                prod.net_price_excl_vat = vatCalc.net_price_excl_vat;
+                prod.gross_price_incl_vat = vatCalc.gross_price_incl_vat;
+            }
+        });
+
+        // 2. Sync linked Purchase Order received quantities if this entry is Against PO
+        if (po.source_po_id) {
+            const linkedPo = store.purchaseOrders.find(
+                (x) => Number(x.id) === Number(po.source_po_id) && Number(x.team_id) === teamId
+            );
+            if (linkedPo && Array.isArray(linkedPo.items)) {
+                invoiceItems.forEach((invIt) => {
+                    const matchedPoIt = linkedPo.items.find((pi) => Number(pi.product_id) === Number(invIt.product_id));
+                    if (matchedPoIt) {
+                        matchedPoIt.received_quantity = Math.min(
+                            Number(matchedPoIt.quantity || 0),
+                            Number(matchedPoIt.received_quantity || 0) + Number(invIt.quantity || 0)
+                        );
+                    }
+                });
+                const allReceived = linkedPo.items.every((pi) => Number(pi.received_quantity || 0) >= Number(pi.quantity || 0));
+                const anyReceived = linkedPo.items.some((pi) => Number(pi.received_quantity || 0) > 0);
+                if (allReceived) linkedPo.status = 'received';
+                else if (anyReceived) linkedPo.status = 'partially_received';
+            }
+        }
+
+        // 3. Record initial payment disbursement & deduct Financial Account balance if paid > 0
+        const paid = Math.max(0, Number(po.paid_amount || 0));
+        if (paid > 0) {
+            const paymentMethod = String(po.payment_method || 'CASH').toUpperCase();
+            const paymentDetails = po.payment_details || {};
+            const teamAccounts = store.forTeam(store.financialAccounts, teamId);
+            let acc = po.financial_account_id
+                ? teamAccounts.find((a) => Number(a.id) === Number(po.financial_account_id))
+                : null;
+            if (!acc) {
+                if (paymentMethod === 'CASH') acc = teamAccounts.find((a) => a.type === 'cash');
+                else if (paymentMethod === 'BANK' || paymentMethod === 'CARD') acc = teamAccounts.find((a) => a.type === 'bank');
+                else if (paymentMethod === 'MFS') acc = teamAccounts.find((a) => a.type === 'mfs' || a.type === 'mobile');
+            }
+            if (!acc) acc = teamAccounts.find((a) => a.is_default) || teamAccounts[0] || null;
+            if (acc) acc.current_balance = Math.max(0, Number(acc.current_balance || 0) - paid);
+
+            const teamPayments = store.forTeam(store.supplierPayments, teamId);
+            const paymentVoucherNo = `VPV-${new Date().getFullYear()}-${String(teamPayments.length + 1).padStart(3, '0')}`;
+            const payRef =
+                paymentMethod === 'MFS'
+                    ? `${paymentDetails.mfs_provider || 'MFS'} ${paymentDetails.mfs_trx_id || challanNo}`
+                    : paymentMethod === 'BANK'
+                      ? `${paymentDetails.bank_name || 'Bank'} ${paymentDetails.bank_account_no || challanNo}`
+                      : paymentMethod === 'CARD'
+                        ? `Card ****${paymentDetails.card_last4 || '0000'}`
+                        : challanNo;
+            store.supplierPayments.push({
+                id: store.genId(),
+                team_id: teamId,
+                voucher_number: paymentVoucherNo,
+                supplier_id: po.supplier_id,
+                purchase_order_id: po.id,
+                order_number: voucherNo,
+                payment_date: po.order_date || store.todayStr(),
+                amount: paid,
+                financial_account_id: acc?.id || null,
+                payment_method: paymentMethod,
+                reference: payRef.trim(),
+                notes: `Approved Payment on Purchase Entry ${voucherNo} (Challan: ${challanNo})`,
+                created_at: store.nowIso(),
+            });
+        }
+
+        // 4. Mark Approved & Stocked
+        po.status = 'received';
+        po.invoice_status = 'APPROVED';
+        po.approval_status = 'approved';
+        po.stock_committed = true;
+        po.approved_by = req.currentUser?.id || 2;
+        po.approved_by_name = req.currentUser?.name || 'Admin';
+        po.approved_at = store.nowIso();
+
+        store.persist();
+
+        const successMsg = `Purchase Entry ${voucherNo} approved! Warehouse stock, product database, and supplier ledger updated.`;
+        if (isJson) {
+            return res.json({ invoice: store.hydratePurchaseOrder(po), message: successMsg });
+        }
+        const redirectTarget =
+            String(req.body.redirect_to || '').startsWith('/')
+                ? req.body.redirect_to
+                : String(req.headers.referer || '').includes('/purchases/pending-approvals')
+                  ? '/purchases/pending-approvals'
+                  : '/purchases';
+        return inertiaRedirect(req, res, redirectTarget, { success: successMsg });
+    });
+
+    router.post('/purchases/:order/reject', (req, res) => {
+        const isJson = !req.headers['x-inertia'] && String(req.headers.accept || '').toLowerCase().includes('application/json');
+        const teamId = getTeamId(req);
+        if (!teamId) {
+            if (isJson) return res.status(403).json({ message: 'No active workspace.' });
+            return inertiaRedirect(req, res, '/admin', { error: 'No active workspace.' });
+        }
+
+        const redirectTarget =
+            String(req.body.redirect_to || '').startsWith('/')
+                ? req.body.redirect_to
+                : String(req.headers.referer || '').includes('/purchases/pending-approvals')
+                  ? '/purchases/pending-approvals'
+                  : '/purchases';
+
+        const po = store.purchaseOrders.find((x) => x.id === Number(req.params.order) && Number(x.team_id) === teamId);
+        if (!po) {
+            if (isJson) return res.status(404).json({ message: 'Purchase voucher not found.' });
+            return inertiaRedirect(req, res, redirectTarget, { error: 'Purchase voucher not found.' });
+        }
+
+        const curStatus = String(po.status || '').toLowerCase();
+        if (po.stock_committed === true || curStatus === 'received') {
+            const msg = `Voucher ${po.order_number} is already approved and stocked, so it cannot be rejected.`;
+            if (isJson) return res.status(422).json({ message: msg });
+            return inertiaRedirect(req, res, redirectTarget, { error: msg });
+        }
+
+        po.status = 'rejected';
+        po.invoice_status = 'REJECTED';
+        po.approval_status = 'rejected';
+        po.stock_committed = false;
+        po.rejected_by = req.currentUser?.id || 2;
+        po.rejected_by_name = req.currentUser?.name || 'Admin';
+        po.rejected_at = store.nowIso();
+        po.rejection_reason = String(req.body.reason || req.body.notes || '').trim();
+        store.persist();
+
+        const msg = `Purchase Entry ${po.order_number} rejected. No stock or database changes were made.`;
+        if (isJson) return res.json({ invoice: store.hydratePurchaseOrder(po), message: msg });
+        return inertiaRedirect(req, res, redirectTarget, { success: msg });
+    });
+
     router.post('/purchases/:order/mark-ordered', (req, res) => {
         const teamId = getTeamId(req);
         const po = store.purchaseOrders.find((x) => x.id === Number(req.params.order) && Number(x.team_id) === teamId);
-        if (po) po.status = 'ordered';
+        if (po) {
+            po.status = 'ordered';
+            store.persist();
+        }
         return inertiaRedirect(req, res, '/purchases', { success: 'PO marked as ordered.' });
     });
 
     router.post('/purchases/:order/receive', (req, res) => {
         const teamId = getTeamId(req);
         const po = store.purchaseOrders.find((x) => x.id === Number(req.params.order) && Number(x.team_id) === teamId);
-        if (po && po.status !== 'received') {
+        if (po && po.status !== 'received' && po.status !== 'pending_approval' && po.status !== 'rejected') {
             po.status = 'received';
             if (po.warehouse_id) {
                 po.items.forEach((it) => {
@@ -973,6 +2427,7 @@ export function createSalesAndProcurementRouter(store, inertia) {
                     }
                 });
             }
+            store.persist();
         }
         return inertiaRedirect(req, res, '/purchases', { success: 'Purchase stock received into warehouse.' });
     });
@@ -980,20 +2435,29 @@ export function createSalesAndProcurementRouter(store, inertia) {
     router.post('/purchases/:order/cancel', (req, res) => {
         const teamId = getTeamId(req);
         const po = store.purchaseOrders.find((x) => x.id === Number(req.params.order) && Number(x.team_id) === teamId);
-        if (po) po.status = 'cancelled';
+        if (po) {
+            po.status = 'cancelled';
+            store.persist();
+        }
         return inertiaRedirect(req, res, '/purchases', { success: 'Purchase order cancelled.' });
     });
 
     router.post('/purchases/:order/close', (req, res) => {
         const teamId = getTeamId(req);
         const po = store.purchaseOrders.find((x) => x.id === Number(req.params.order) && Number(x.team_id) === teamId);
-        if (po) po.status = 'closed';
+        if (po) {
+            po.status = 'closed';
+            store.persist();
+        }
         return inertiaRedirect(req, res, '/purchases', { success: 'Purchase order closed.' });
     });
 
     router.post('/purchases/:order/pay', (req, res) => {
         const teamId = getTeamId(req);
         const po = store.purchaseOrders.find((x) => x.id === Number(req.params.order) && Number(x.team_id) === teamId);
+        if (po && !isPurchaseCommitted(po)) {
+            return inertiaRedirect(req, res, '/purchases', { error: `Approve ${po.order_number} first before recording vendor payments.` });
+        }
         const amt = Math.max(0, Number(req.body.amount || 0));
         if (po && amt > 0) {
             const payable = Math.min(amt, Math.max(0, Number(po.due_amount || 0))) || amt;
@@ -1025,25 +2489,174 @@ export function createSalesAndProcurementRouter(store, inertia) {
     });
 
     router.get(['/purchases/:order/pdf', '/purchases/:order/voucher'], (req, res) => {
-        const teamId = getTeamId(req);
-        const po = store.purchaseOrders.find((x) => x.id === Number(req.params.order) && Number(x.team_id) === teamId);
+        let resolvedUser = req.currentUser || null;
+        let resolvedTeam = req.currentTeam || null;
+
+        if (req.query.pt) {
+            const verified = verifyReportPrintToken(req.query.pt, store);
+            if (verified) {
+                resolvedUser = verified.user;
+                resolvedTeam = verified.team;
+            }
+        }
+
+        const teamId = resolvedTeam?.id ? Number(resolvedTeam.id) : getTeamId(req);
+        const rawParam = String(req.params.order || '').trim();
+        const numericId = Number(rawParam);
+
+        const matchesParam = (x) =>
+            (Number.isFinite(numericId) && Number(x.id) === numericId) ||
+            String(x.order_number || '') === rawParam ||
+            String(x.po_number || '') === rawParam;
+
+        let po = teamId
+            ? store.purchaseOrders.find((x) => matchesParam(x) && Number(x.team_id) === teamId)
+            : null;
+
+        // Fallback when opened in a new browser tab outside iframe: allow if user has access to the PO's team
+        if (!po && resolvedUser) {
+            const candidate = store.purchaseOrders.find((x) => matchesParam(x));
+            if (
+                candidate &&
+                (resolvedUser.is_super_admin ||
+                    (resolvedUser.team_ids || []).map(Number).includes(Number(candidate.team_id)))
+            ) {
+                po = candidate;
+                resolvedTeam = store.teams.find((t) => Number(t.id) === Number(candidate.team_id)) || resolvedTeam;
+            }
+        }
+
         if (!po) return res.status(404).send('PO not found');
         const hydrated = store.hydratePurchaseOrder(po);
-        const rows = hydrated.items.map((it) => ({
-            name: it.product?.name || 'Item',
-            qty: it.quantity,
-            price: it.unit_cost,
-            total: it.total_cost,
-        }));
-        const brandName = req.currentTeam?.name || store.siteSettings.brand_name;
+        const effectiveTeam = resolvedTeam || req.currentTeam;
+        const effectiveTeamId = effectiveTeam?.id ? Number(effectiveTeam.id) : Number(po.team_id);
+        const company = buildCompanyVoucherMeta(effectiveTeam, store);
+        const sym = company.currency_symbol;
+
+        const isPurchaseVoucher =
+            hydrated.document_type === 'purchase_invoice' ||
+            String(hydrated.voucher_no || hydrated.order_number || '').startsWith('PV-');
+
+        const rows = (hydrated.items || []).map((it) => {
+            const qty = Number(it.quantity || 0);
+            const price = Number(it.unit_cost || 0);
+            const disc = Number(it.discount || 0);
+            const lineTotal = Number(it.total_cost ?? it.line_total ?? Math.max(0, qty * price - disc));
+            return {
+                name: it.product?.name || 'Item',
+                size_style: it.product?.size_style || '',
+                barcode: it.product?.barcode || '',
+                sku: it.product?.sku || '',
+                qty,
+                unit: it.unit || it.product?.unit || 'PCS',
+                price,
+                discount: disc,
+                total: lineTotal,
+                note: it.item_note || '',
+            };
+        });
+
+        const grossSubtotal = Number(
+            hydrated.subtotal ?? rows.reduce((s, r) => s + r.qty * r.price, 0)
+        );
+        const discountAmt = Number(
+            hydrated.discount_amount ?? rows.reduce((s, r) => s + r.discount, 0)
+        );
+        const shippingCost = Number(hydrated.shipping_cost || 0);
+        const otherCost = Number(hydrated.other_cost || 0);
+        const totalAmt = Number(hydrated.total_amount || 0);
+        const paidAmt = Number(hydrated.paid_amount || 0);
+        const dueAmt = Number(hydrated.due_amount || 0);
+
+        const previousDue =
+            hydrated.previous_due !== undefined && hydrated.previous_due !== null
+                ? Number(hydrated.previous_due)
+                : computeSupplierPreviousDue(store, effectiveTeamId, hydrated.supplier_id, po);
+        const totalPayableWithPrev = Number((totalAmt + previousDue).toFixed(2));
+        const presentOutstandingDue =
+            hydrated.present_outstanding_due !== undefined && hydrated.present_outstanding_due !== null
+                ? Number(hydrated.present_outstanding_due)
+                : Number((previousDue + dueAmt).toFixed(2));
+
+        const payDetails = hydrated.payment_details || {};
+        const paymentMethodLabel = String(hydrated.payment_method || payDetails.method || 'CREDIT').toUpperCase();
+        const paymentRef =
+            paymentMethodLabel === 'MFS' && (payDetails.mfs_provider || payDetails.mfs_trx_id)
+                ? `${payDetails.mfs_provider || 'MFS'} ${payDetails.mfs_trx_id || ''}`.trim()
+                : paymentMethodLabel === 'BANK' && (payDetails.bank_name || payDetails.bank_account_no)
+                  ? `${payDetails.bank_name || 'Bank'} ${payDetails.bank_account_no || ''}`.trim()
+                  : paymentMethodLabel === 'CARD' && payDetails.card_last4
+                    ? `Card ****${payDetails.card_last4}`
+                    : '';
+
+        const summaryLines = [
+            { label: 'Gross Subtotal', amount: grossSubtotal },
+            ...(discountAmt > 0 ? [{ label: 'Total Discount (-)', value: `-${fmtMoney(discountAmt, sym)}`, type: 'discount' }] : []),
+            ...(shippingCost > 0 ? [{ label: 'Shipping & Freight (+)', value: `+${fmtMoney(shippingCost, sym)}` }] : []),
+            ...(otherCost > 0 ? [{ label: 'Other Handling Fees (+)', value: `+${fmtMoney(otherCost, sym)}` }] : []),
+            { label: isPurchaseVoucher ? 'Net Invoice Total' : 'Net Order Total', amount: totalAmt, type: 'subtotal' },
+            { label: 'Supplier Previous Due (+)', amount: previousDue, type: 'previous_due' },
+            { label: 'Total Payable Amount', amount: totalPayableWithPrev, type: 'total_payable' },
+            { label: `Amount Paid (${paymentMethodLabel})`, amount: paidAmt, type: 'paid' },
+            {
+                label: 'Present Outstanding Payable',
+                amount: presentOutstandingDue,
+                type: 'due_highlight',
+                subtext:
+                    presentOutstandingDue <= 0
+                        ? 'Supplier account settled'
+                        : `Current Bill Due: ${fmtMoney(dueAmt, sym)} + Previous Due: ${fmtMoney(previousDue, sym)}`,
+            },
+        ];
+
         return res.send(
-            renderPrintableInvoiceHtml(
-                `Purchase Order #${hydrated.order_number}`,
-                `Supplier: ${hydrated.supplier?.name || 'Vendor'} | Date: ${hydrated.order_date}`,
+            renderModernVoucherHtml({
+                documentType: isPurchaseVoucher ? 'Purchase Invoice Voucher' : 'Purchase Order',
+                documentNo: hydrated.voucher_no || hydrated.po_number || hydrated.order_number || `PO-${hydrated.id}`,
+                status: hydrated.invoice_status || hydrated.status || 'POSTED',
+                issueDate: hydrated.order_date || '',
+                dueDate: hydrated.due_date || hydrated.expected_date || '',
+                company,
+                partyTitle: 'Supplier / Vendor',
+                party: {
+                    name: hydrated.supplier?.name || 'Supplier',
+                    code: hydrated.supplier?.supplier_code || hydrated.supplier?.short_name || '',
+                    contact: hydrated.supplier?.contact_name || hydrated.supplier?.contact_person || '',
+                    phone: hydrated.supplier?.phone || '',
+                    email: hydrated.supplier?.email || '',
+                    bin: hydrated.supplier?.tax_number || '',
+                    address: hydrated.supplier?.address || '',
+                },
+                metaTitle: isPurchaseVoucher ? 'Receipt & Reference' : 'Fulfillment & Reference',
+                metaRows: [
+                    { label: 'Warehouse Hub', value: hydrated.warehouse?.name || 'Main Warehouse' },
+                    ...(hydrated.supplier_invoice_number || hydrated.supplier_ref
+                        ? [{ label: 'Challan / Inv #', value: hydrated.supplier_invoice_number || hydrated.supplier_ref, mono: true }]
+                        : []),
+                    ...(hydrated.source_po_number ? [{ label: 'Source PO Ref', value: hydrated.source_po_number, mono: true }] : []),
+                    ...(hydrated.grn_reference ? [{ label: 'GRN Ref', value: hydrated.grn_reference, mono: true }] : []),
+                ],
+                paymentTitle: 'Dates & Settlement',
+                paymentRows: [
+                    { label: isPurchaseVoucher ? 'Purchase Date' : 'Order Date', value: hydrated.order_date || '—', mono: true },
+                    { label: isPurchaseVoucher ? 'Due Date' : 'Expected Date', value: hydrated.due_date || hydrated.expected_date || '—', mono: true },
+                    { label: 'Payment Method', value: paymentMethodLabel, mono: true },
+                    { label: 'Payment Status', value: String(hydrated.payment_status || (dueAmt <= 0 ? 'PAID' : paidAmt > 0 ? 'PARTIAL' : 'UNPAID')).toUpperCase() },
+                ],
+                priceColumnLabel: 'Unit Cost',
+                showSkuColumn: true,
+                showDiscountColumn: rows.some((r) => r.discount > 0),
                 rows,
-                `<div><strong>Total: ৳${hydrated.total_amount.toLocaleString()}</strong></div><div>Paid: ৳${hydrated.paid_amount.toLocaleString()} | Due: ৳${hydrated.due_amount.toLocaleString()}</div>`,
-                brandName
-            )
+                summaryLines,
+                wordsAmount: presentOutstandingDue > 0 ? presentOutstandingDue : totalAmt,
+                wordsLabel: presentOutstandingDue > 0 ? 'Present Outstanding Payable in Words' : 'Net Invoice Total in Words',
+                notes: hydrated.notes || 'Goods received, inspected, and verified against purchase terms.',
+                paymentRef,
+                signatures: isPurchaseVoucher
+                    ? ['Received By (Store)', 'Verified By (Accounts)', 'Supplier Signature']
+                    : ['Prepared By', 'Authorized Approval', 'Supplier Acceptance'],
+                autoPrint: req.query.print === '1',
+            })
         );
     });
 
@@ -1057,7 +2670,7 @@ export function createSalesAndProcurementRouter(store, inertia) {
         const teamPOs = store.forTeam(store.purchaseOrders, teamId);
 
         let list = teamSuppliers.map((s) => {
-            const pos = teamPOs.filter((po) => po.supplier_id === s.id);
+            const pos = teamPOs.filter((po) => po.supplier_id === s.id && isPurchaseCommitted(po));
             const contact = s.contact_name || s.contact_person || '';
             return {
                 ...s,
@@ -1102,14 +2715,23 @@ export function createSalesAndProcurementRouter(store, inertia) {
     });
 
     router.post('/vendors', (req, res) => {
+        const isJson = !req.headers['x-inertia'] && String(req.headers.accept || '').toLowerCase().includes('application/json');
         const teamId = getTeamId(req);
-        if (!teamId) return inertiaRedirect(req, res, '/admin', { error: 'No active workspace.' });
+        if (!teamId) {
+            if (isJson) return res.status(403).json({ message: 'No active workspace.' });
+            return inertiaRedirect(req, res, '/admin', { error: 'No active workspace.' });
+        }
+        const nameVal = String(req.body.name || '').trim();
+        if (!nameVal) {
+            if (isJson) return res.status(422).json({ message: 'Supplier / Company name is required.' });
+            return inertiaRedirect(req, res, '/vendors', { error: 'Supplier name is required.' });
+        }
         const contactVal = String(req.body.contact_name ?? req.body.contact_person ?? '').trim();
         const shortNameVal = String(req.body.short_name || '').trim().toUpperCase();
-        store.suppliers.push({
+        const createdVendor = {
             id: store.genId(),
             team_id: teamId,
-            name: String(req.body.name || 'New Vendor').trim(),
+            name: nameVal,
             short_name: shortNameVal,
             contact_name: contactVal,
             contact_person: contactVal,
@@ -1120,8 +2742,16 @@ export function createSalesAndProcurementRouter(store, inertia) {
             payment_terms: req.body.payment_terms || 'Net 30',
             opening_balance: Number(req.body.opening_balance || 0),
             is_active: req.body.is_active !== undefined ? Boolean(req.body.is_active) : true,
-        });
+        };
+        store.suppliers.push(createdVendor);
         store.persist();
+        if (isJson) {
+            return res.status(201).json({
+                supplier: createdVendor,
+                vendor: createdVendor,
+                message: `Supplier "${createdVendor.name}" created.`,
+            });
+        }
         return inertiaRedirect(req, res, '/vendors', { success: 'Vendor created.' });
     });
 
@@ -1176,25 +2806,68 @@ export function createSalesAndProcurementRouter(store, inertia) {
         const teamId = getTeamId(req);
         if (!teamId) return res.redirect('/admin');
         const teamSuppliers = store.forTeam(store.suppliers, teamId);
-        const teamPOs = store.forTeam(store.purchaseOrders, teamId);
+        const teamPOs = store.forTeam(store.purchaseOrders, teamId).filter(isPurchaseCommitted);
+        const q = String(req.query.search || '').trim().toLowerCase();
+        const filterMode = String(req.query.filter || 'all_with_dues').trim().toLowerCase();
 
-        const list = teamSuppliers.map((s) => {
+        const allList = teamSuppliers.map((s) => {
             const pos = teamPOs.filter((po) => po.supplier_id === s.id);
             const procured = pos.reduce((sum, po) => sum + Number(po.total_amount || 0), 0);
-            const paid = pos.reduce((sum, po) => sum + Number(po.paid_amount || 0), 0);
-            const due = pos.reduce((sum, po) => sum + Number(po.due_amount || 0), 0) + Number(s.opening_balance || 0);
-            return { ...s, total_procured: procured, total_paid: paid, outstanding_due: due, unpaid_orders: pos.filter((po) => po.due_amount > 0) };
+            const paid = pos.reduce((sum, po) => sum + Number(po.paid_amount || 0), 0) + Number(s.opening_balance_paid || 0);
+            const openingDue = Math.max(0, Number(s.opening_balance || 0));
+            const due = pos.reduce((sum, po) => sum + Number(po.due_amount || 0), 0) + openingDue;
+            const dueOrders = pos
+                .filter((po) => Number(po.due_amount || 0) > 0)
+                .map((po) => ({
+                    ...po,
+                    po_number: po.order_number || po.po_number,
+                    order_date: po.ordered_at || po.order_date || po.created_at,
+                }));
+            if (openingDue > 0) {
+                dueOrders.unshift({
+                    id: 'OPENING-BAL',
+                    order_number: 'OPENING-BAL',
+                    po_number: 'OPENING-BAL',
+                    order_date: s.created_at || store.todayStr(),
+                    total_amount: openingDue + Number(s.opening_balance_paid || 0),
+                    paid_amount: Number(s.opening_balance_paid || 0),
+                    due_amount: openingDue,
+                });
+            }
+            return {
+                ...s,
+                total_procured: procured,
+                total_paid: paid,
+                outstanding_due: Number(due.toFixed(2)),
+                due_orders: dueOrders,
+                unpaid_orders: dueOrders,
+            };
         });
+
+        let filtered = allList;
+        if (q) {
+            filtered = filtered.filter((v) =>
+                [v.name, v.phone, v.email, v.contact_person, v.contact_name]
+                    .filter(Boolean)
+                    .some((val) => String(val).toLowerCase().includes(q))
+            );
+        }
+        if (filterMode === 'all_with_dues') {
+            filtered = filtered.filter((v) => v.outstanding_due > 0);
+        } else if (filterMode === 'settled') {
+            filtered = filtered.filter((v) => v.outstanding_due <= 0);
+        }
+
         return renderInertia(req, res, 'VendorDues/Index', {
-            vendors: store.paginate(list, req.query.page, 15, '/vendor-dues', req.query),
+            vendors: store.paginate(filtered, req.query.page, 15, '/vendor-dues', req.query),
             metrics: {
-                total_procured: list.reduce((s, v) => s + v.total_procured, 0),
-                total_paid: list.reduce((s, v) => s + v.total_paid, 0),
-                outstanding_due: list.reduce((s, v) => s + v.outstanding_due, 0),
-                vendors_with_due: list.filter((v) => v.outstanding_due > 0).length,
+                total_procured: allList.reduce((s, v) => s + v.total_procured, 0),
+                total_paid: allList.reduce((s, v) => s + v.total_paid, 0),
+                outstanding_due: allList.reduce((s, v) => s + v.outstanding_due, 0),
+                vendors_with_due: allList.filter((v) => v.outstanding_due > 0).length,
             },
             financialAccounts: store.forTeam(store.financialAccounts, teamId),
-            filters: { search: req.query.search || '' },
+            filters: { search: req.query.search || '', filter: filterMode },
         });
     });
 
@@ -1204,7 +2877,7 @@ export function createSalesAndProcurementRouter(store, inertia) {
         const sup = store.getSupplier(supplierId, teamId);
         if (!sup) return inertiaRedirect(req, res, '/vendor-dues', { error: 'Vendor not found.' });
 
-        const teamPOs = store.forTeam(store.purchaseOrders, teamId).filter((po) => po.supplier_id === supplierId && po.status !== 'cancelled');
+        const teamPOs = store.forTeam(store.purchaseOrders, teamId).filter((po) => po.supplier_id === supplierId && isPurchaseCommitted(po));
         const allocations = Array.isArray(req.body.allocations) ? req.body.allocations : [];
         let totalApplied = 0;
         const appliedOrderNumbers = [];
@@ -1214,7 +2887,17 @@ export function createSalesAndProcurementRouter(store, inertia) {
             allocations.forEach((alloc) => {
                 const payAmt = Math.max(0, Number(alloc.amount || 0));
                 if (payAmt <= 0) return;
-                const po = teamPOs.find((p) => p.id === Number(alloc.purchase_order_id));
+                const targetKey = alloc.purchase_order_id ?? alloc.order_id;
+                if (String(targetKey) === 'OPENING-BAL') {
+                    if (Number(sup.opening_balance || 0) <= 0) return;
+                    const openApplied = Math.min(Number(sup.opening_balance || 0), payAmt);
+                    sup.opening_balance = Math.max(0, Number(sup.opening_balance || 0) - openApplied);
+                    sup.opening_balance_paid = Number(sup.opening_balance_paid || 0) + openApplied;
+                    totalApplied += openApplied;
+                    appliedOrderNumbers.push('OPENING-BAL');
+                    return;
+                }
+                const po = teamPOs.find((p) => p.id === Number(targetKey));
                 if (!po || Number(po.due_amount || 0) <= 0) return;
                 const applied = Math.min(Number(po.due_amount || 0), payAmt);
                 po.paid_amount = Number(po.paid_amount || 0) + applied;
@@ -1334,7 +3017,7 @@ export function createSalesAndProcurementRouter(store, inertia) {
         const statusFilter = String(query.status || 'all').trim().toLowerCase();
 
         const teamSuppliers = buildSupplierListForReports(teamId);
-        const teamPOs = store.forTeam(store.purchaseOrders, teamId).filter((po) => po.status !== 'cancelled');
+        const teamPOs = store.forTeam(store.purchaseOrders, teamId).filter(isPurchaseCommitted);
         const teamPayments = store.forTeam(store.supplierPayments, teamId);
 
         const allRows = teamSuppliers.map((s) => {
@@ -1427,7 +3110,7 @@ export function createSalesAndProcurementRouter(store, inertia) {
 
         const teamSuppliers = buildSupplierListForReports(teamId);
         const supplierMap = new Map(teamSuppliers.map((s) => [s.id, s]));
-        const teamPOs = store.forTeam(store.purchaseOrders, teamId).filter((po) => po.status !== 'cancelled');
+        const teamPOs = store.forTeam(store.purchaseOrders, teamId).filter(isPurchaseCommitted);
 
         const allPayables = [];
 
@@ -1559,7 +3242,7 @@ export function createSalesAndProcurementRouter(store, inertia) {
 
             const pos = store
                 .forTeam(store.purchaseOrders, teamId)
-                .filter((po) => po.supplier_id === selectedSupplier.id && po.status !== 'cancelled');
+                .filter((po) => po.supplier_id === selectedSupplier.id && isPurchaseCommitted(po));
             const payments = store
                 .forTeam(store.supplierPayments, teamId)
                 .filter((p) => p.supplier_id === selectedSupplier.id);
@@ -2450,14 +4133,68 @@ export function createSalesAndProcurementRouter(store, inertia) {
         const teamId = getTeamId(req);
         const q = store.quotations.find((x) => x.id === Number(req.params.quotation) && Number(x.team_id) === teamId);
         if (!q) return res.status(404).send('Not found');
-        const rows = q.items.map((it) => ({
-            name: store.getProduct(it.product_id, teamId)?.name || 'Item',
-            qty: it.quantity,
-            price: it.unit_price,
-            total: it.total_price,
-        }));
-        const brandName = req.currentTeam?.name || store.siteSettings.brand_name;
-        return res.send(renderPrintableInvoiceHtml(`Quotation #${q.quotation_number}`, `Date: ${q.quotation_date}`, rows, `<strong>Total: ৳${q.total_amount.toLocaleString()}</strong>`, brandName));
+        const customer = q.customer_id ? store.getCustomer(q.customer_id, teamId) : null;
+        const company = buildCompanyVoucherMeta(req.currentTeam, store);
+        const sym = company.currency_symbol;
+        const rows = (q.items || []).map((it) => {
+            const prod = store.getProduct(it.product_id, teamId);
+            return {
+                name: prod?.name || 'Item',
+                size_style: prod?.size_style || '',
+                barcode: prod?.barcode || '',
+                sku: prod?.sku || '',
+                qty: Number(it.quantity || 0),
+                unit: prod?.unit || 'PCS',
+                price: Number(it.unit_price || 0),
+                total: Number(it.total_price || Number(it.quantity || 0) * Number(it.unit_price || 0)),
+            };
+        });
+        const subtotalAmt = Number(q.subtotal ?? rows.reduce((s, r) => s + r.total, 0));
+        const discountAmt = Number(q.discount_amount || 0);
+        const taxAmt = Number(q.tax_amount || 0);
+        const totalAmt = Number(q.total_amount || 0);
+
+        return res.send(
+            renderModernVoucherHtml({
+                documentType: 'Price Quotation',
+                documentNo: q.quotation_number || `QT-${q.id}`,
+                status: q.status || 'QUOTED',
+                issueDate: q.quotation_date || '',
+                dueDate: q.valid_until || '',
+                company,
+                partyTitle: 'Quotation For',
+                party: {
+                    name: customer?.name || q.customer_name || 'Prospective Client',
+                    phone: customer?.phone || '',
+                    email: customer?.email || '',
+                    address: customer?.address || '',
+                },
+                metaTitle: 'Proposal Summary',
+                metaRows: [
+                    { label: 'Quotation Ref', value: q.quotation_number || `QT-${q.id}`, mono: true },
+                    { label: 'Total Items', value: String(rows.length) },
+                ],
+                paymentTitle: 'Validity & Terms',
+                paymentRows: [
+                    { label: 'Quotation Date', value: q.quotation_date || '—', mono: true },
+                    { label: 'Valid Until', value: q.valid_until || '—', mono: true },
+                ],
+                priceColumnLabel: 'Unit Price',
+                showSkuColumn: true,
+                rows,
+                summaryLines: [
+                    { label: 'Gross Subtotal', amount: subtotalAmt },
+                    ...(discountAmt > 0 ? [{ label: 'Discount (-)', value: `-${fmtMoney(discountAmt, sym)}`, type: 'discount' }] : []),
+                    ...(taxAmt > 0 ? [{ label: 'VAT / Tax (+)', amount: taxAmt }] : []),
+                    { label: 'Estimated Grand Total', amount: totalAmt, type: 'subtotal' },
+                ],
+                wordsAmount: totalAmt,
+                wordsLabel: 'Quoted Amount in Words',
+                notes: q.notes || 'This quotation is valid until the specified validity date and subject to stock availability.',
+                signatures: ['Prepared By', 'Sales Approval', 'Client Acceptance'],
+                autoPrint: req.query.print === '1',
+            })
+        );
     });
 
     // Delivery Challans
@@ -2468,6 +4205,14 @@ export function createSalesAndProcurementRouter(store, inertia) {
             ...ch,
             customer: store.getCustomer(ch.customer_id, teamId),
             warehouse: store.getWarehouse(ch.warehouse_id, teamId),
+            items: (ch.items || []).map((it) => {
+                const prod = store.getProduct(it.product_id, teamId);
+                return {
+                    ...it,
+                    product: prod || it.product || null,
+                    size_style: it.size_style || prod?.size_style || '',
+                };
+            }),
         }));
         return renderInertia(req, res, 'Challans/Index', {
             challans: store.paginate(list, req.query.page, 15, '/challans', req.query),
@@ -2510,12 +4255,16 @@ export function createSalesAndProcurementRouter(store, inertia) {
             driver_phone: req.body.driver_phone || '',
             status: 'in_transit',
             notes: req.body.notes || '',
-            items: (so?.items || []).map((it) => ({
-                id: it.id,
-                product_id: it.product_id,
-                product_name: store.getProduct(it.product_id, teamId)?.name || 'Item',
-                quantity: it.quantity,
-            })),
+            items: (so?.items || []).map((it) => {
+                const prod = store.getProduct(it.product_id, teamId);
+                return {
+                    id: it.id,
+                    product_id: it.product_id,
+                    product_name: prod?.name || 'Item',
+                    size_style: prod?.size_style || '',
+                    quantity: it.quantity,
+                };
+            }),
         });
         return inertiaRedirect(req, res, '/challans', { success: 'Delivery challan created.' });
     });
@@ -2524,8 +4273,15 @@ export function createSalesAndProcurementRouter(store, inertia) {
         const teamId = getTeamId(req);
         const ch = store.challans.find((x) => x.id === Number(req.params.challan) && Number(x.team_id) === teamId);
         if (!ch) return res.redirect('/challans');
+        const hydratedChallan = {
+            ...ch,
+            items: (ch.items || []).map((it) => ({
+                ...it,
+                size_style: it.size_style || store.getProduct(it.product_id, teamId)?.size_style || '',
+            })),
+        };
         return renderInertia(req, res, 'Challans/Edit', {
-            challan: ch,
+            challan: hydratedChallan,
             orders: store.forTeam(store.salesOrders, teamId).map(store.hydrateSalesOrder),
         });
     });
@@ -2558,16 +4314,61 @@ export function createSalesAndProcurementRouter(store, inertia) {
         const teamId = getTeamId(req);
         const ch = store.challans.find((x) => x.id === Number(req.params.challan) && Number(x.team_id) === teamId);
         if (!ch) return res.status(404).send('Not found');
-        const rows = (ch.items || []).map((it) => ({ name: it.product_name, qty: it.quantity, price: 0, total: 0 }));
-        const brandName = req.currentTeam?.name || store.siteSettings.brand_name;
+        const customer = ch.customer_id ? store.getCustomer(ch.customer_id, teamId) : null;
+        const warehouse = ch.warehouse_id ? store.getWarehouse(ch.warehouse_id, teamId) : null;
+        const company = buildCompanyVoucherMeta(req.currentTeam, store);
+        const rows = (ch.items || []).map((it) => {
+            const prod = store.getProduct(it.product_id, teamId);
+            return {
+                name: it.product_name || prod?.name || 'Item',
+                size_style: it.size_style || prod?.size_style || '',
+                barcode: prod?.barcode || '',
+                sku: prod?.sku || '',
+                qty: Number(it.quantity || 0),
+                unit: prod?.unit || 'PCS',
+                price: 0,
+                total: 0,
+                note: it.packaging_description || '',
+            };
+        });
+        const totalUnits = rows.reduce((s, r) => s + r.qty, 0);
+
         return res.send(
-            renderPrintableInvoiceHtml(
-                `Delivery Challan #${ch.challan_number}`,
-                `Driver: ${ch.driver_name || 'N/A'} | Address: ${ch.delivery_address}`,
+            renderModernVoucherHtml({
+                documentType: 'Delivery Challan',
+                documentNo: ch.challan_number || `DC-${ch.id}`,
+                status: ch.status || 'IN_TRANSIT',
+                issueDate: ch.challan_date || '',
+                company,
+                partyTitle: 'Deliver To (Consignee)',
+                party: {
+                    name: customer?.name || 'Customer',
+                    phone: customer?.phone || '',
+                    address: ch.delivery_address || customer?.address || '',
+                },
+                metaTitle: 'Transport & Dispatch',
+                metaRows: [
+                    { label: 'Origin Hub', value: warehouse?.name || 'Main Warehouse' },
+                    { label: 'Vehicle No.', value: ch.vehicle_no || '—', mono: true },
+                    { label: 'Driver', value: ch.driver_name || '—' },
+                    ...(ch.driver_phone ? [{ label: 'Driver Phone', value: ch.driver_phone, mono: true }] : []),
+                ],
+                paymentTitle: 'Challan Details',
+                paymentRows: [
+                    { label: 'Dispatch Date', value: ch.challan_date || '—', mono: true },
+                    { label: 'Delivery Status', value: String(ch.status || 'IN_TRANSIT').replace('_', ' ').toUpperCase() },
+                ],
+                showSkuColumn: true,
+                hidePrices: true,
                 rows,
-                `Status: ${ch.status}`,
-                brandName
-            )
+                summaryLines: [
+                    { label: 'Total Line Items', value: String(rows.length) },
+                    { label: 'Total Units Dispatched', value: String(totalUnits), type: 'subtotal' },
+                ],
+                notes: ch.notes || 'Please verify physical item quantities upon delivery and sign below.',
+                signatures: ['Dispatched By (Store)', 'Carrier / Driver Signature', 'Received in Good Condition'],
+                autoPrint: req.query.print === '1',
+            })
         );
     });
 
@@ -2644,15 +4445,64 @@ export function createSalesAndProcurementRouter(store, inertia) {
         const teamId = getTeamId(req);
         const r = store.productReturns.find((x) => x.id === Number(req.params.return) && Number(x.team_id) === teamId);
         if (!r) return res.status(404).send('Not found');
-        const brandName = req.currentTeam?.name || store.siteSettings.brand_name;
+        const customer = r.customer_id ? store.getCustomer(r.customer_id, teamId) : null;
+        const warehouse = r.warehouse_id ? store.getWarehouse(r.warehouse_id, teamId) : null;
+        const company = buildCompanyVoucherMeta(req.currentTeam, store);
+        const refundAmt = Number(r.refund_amount || 0);
+        const rows = (r.items || []).map((it) => {
+            const prod = store.getProduct(it.product_id, teamId);
+            return {
+                name: it.product_name || prod?.name || 'Returned Item',
+                size_style: it.size_style || prod?.size_style || '',
+                sku: prod?.sku || '',
+                qty: Number(it.quantity || 1),
+                unit: prod?.unit || 'PCS',
+                price: Number(it.unit_price || 0),
+                total: Number(it.total_price || Number(it.quantity || 1) * Number(it.unit_price || 0)),
+            };
+        });
+
         return res.send(
-            renderPrintableInvoiceHtml(
-                `Credit Note #${r.return_number}`,
-                `Reason: ${r.reason}`,
-                [],
-                `<strong>Refund Amount: ৳${Number(r.refund_amount || 0).toLocaleString()}</strong>`,
-                brandName
-            )
+            renderModernVoucherHtml({
+                documentType: 'Credit Note / Return Voucher',
+                documentNo: r.return_number || `RMA-${r.id}`,
+                status: r.status || 'APPROVED',
+                issueDate: r.return_date || '',
+                company,
+                partyTitle: 'Issued To (Customer)',
+                party: {
+                    name: customer?.name || 'Customer',
+                    phone: customer?.phone || '',
+                    address: customer?.address || '',
+                },
+                metaTitle: 'Return Details',
+                metaRows: [
+                    { label: 'Receiving Hub', value: warehouse?.name || 'Main Warehouse' },
+                    { label: 'Reason', value: r.reason || 'Customer Return' },
+                ],
+                paymentTitle: 'Voucher Dates',
+                paymentRows: [
+                    { label: 'Return Date', value: r.return_date || '—', mono: true },
+                    { label: 'Refund Status', value: String(r.status || 'PENDING').toUpperCase() },
+                ],
+                priceColumnLabel: 'Unit Refund',
+                showSkuColumn: rows.length > 0,
+                rows,
+                summaryLines: [
+                    { label: 'Approved Credit / Refund', amount: refundAmt, type: 'subtotal' },
+                    {
+                        label: 'Total Refund Payable',
+                        amount: refundAmt,
+                        type: 'due_highlight',
+                        subtext: 'Credit note settlement value',
+                    },
+                ],
+                wordsAmount: refundAmt,
+                wordsLabel: 'Refund Amount in Words',
+                notes: r.reason || 'Credit note issued for returned merchandise.',
+                signatures: ['Inspected By (Store)', 'Accounts Approval', 'Customer Acknowledgment'],
+                autoPrint: req.query.print === '1',
+            })
         );
     });
 

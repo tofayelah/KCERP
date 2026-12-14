@@ -1,5 +1,5 @@
 <script setup>
-import { ref } from 'vue';
+import { ref, watch, onMounted, onUnmounted } from 'vue';
 import { Head, router, useForm } from '@inertiajs/vue3';
 import AppLayout from '@/Layouts/AppLayout.vue';
 import Modal from '@/Components/Modal.vue';
@@ -8,6 +8,9 @@ import CurrencyDisplay from '@/Components/CurrencyDisplay.vue';
 import Pagination from '@/Components/Pagination.vue';
 import ActionDropdown from '@/Components/ActionDropdown.vue';
 import { formatDate } from '@/Utils/date';
+import { useCloudSync } from '@/Utils/cloudSync';
+
+const { scheduleCloudSync } = useCloudSync();
 
 const props = defineProps({
     page_title: String,
@@ -18,6 +21,16 @@ const props = defineProps({
 
 const statusFilter = ref(props.filters?.status || 'pending');
 const search = ref(props.filters?.search || '');
+
+watch(
+    () => props.filters,
+    (next) => {
+        if (!next) return;
+        statusFilter.value = next.status || 'pending';
+        search.value = next.search || '';
+    },
+    { deep: true }
+);
 
 function applyFilters() {
     router.get(route('admin.payments.index'), {
@@ -41,6 +54,9 @@ function executeApprovePayment() {
     isApprovingPayment.value = true;
     router.post(route('admin.payments.approve', approvingPayment.value.id), {}, {
         preserveScroll: true,
+        onSuccess: (page) => {
+            scheduleCloudSync(page?.props?.cloud_sync, { immediate: true, forcePush: true });
+        },
         onFinish: () => {
             isApprovingPayment.value = false;
             approvingPayment.value = null;
@@ -65,9 +81,10 @@ function openRejectModal(payment) {
 function submitReject() {
     if (!rejectingPayment.value) return;
     rejectForm.post(route('admin.payments.reject', rejectingPayment.value.id), {
-        onSuccess: () => {
+        onSuccess: (page) => {
             isRejectModalOpen.value = false;
             rejectingPayment.value = null;
+            scheduleCloudSync(page?.props?.cloud_sync, { immediate: true, forcePush: true });
         },
     });
 }
@@ -80,6 +97,44 @@ function paymentStatusClass(status) {
         default: return 'bg-slate-50 text-slate-700 border-slate-200';
     }
 }
+
+let refreshTimer = null;
+let isRefreshing = false;
+
+function refreshPayments() {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (isRefreshing || approvingPayment.value || isRejectModalOpen.value) return;
+    isRefreshing = true;
+    router.reload({
+        only: ['payments', 'metrics', 'cloud_sync'],
+        preserveScroll: true,
+        preserveState: true,
+        onFinish: () => {
+            isRefreshing = false;
+        },
+    });
+}
+
+function handleVisibilityChange() {
+    if (typeof document !== 'undefined' && !document.hidden) {
+        refreshPayments();
+    }
+}
+
+onMounted(() => {
+    window.addEventListener('focus', refreshPayments);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    refreshTimer = window.setInterval(refreshPayments, 15000);
+});
+
+onUnmounted(() => {
+    window.removeEventListener('focus', refreshPayments);
+    document.removeEventListener('visibilitychange', handleVisibilityChange);
+    if (refreshTimer) {
+        clearInterval(refreshTimer);
+        refreshTimer = null;
+    }
+});
 </script>
 
 <template>
@@ -199,7 +254,15 @@ function paymentStatusClass(status) {
                                     <span class="max-w-[170px] lg:max-w-[220px] truncate block" :title="pmt.team?.name">{{ pmt.team?.name }}</span>
                                 </td>
                                 <td class="py-3 px-4 font-sans text-slate-700 whitespace-nowrap">
-                                    {{ pmt.plan?.name }} ({{ pmt.billing_cycle }})
+                                    <div class="font-bold text-slate-900">
+                                        {{ pmt.plan?.name }} <span class="text-[11px] uppercase text-indigo-600">({{ pmt.billing_cycle }})</span>
+                                    </div>
+                                    <div
+                                        v-if="pmt.previous_plan_name && (pmt.previous_plan_name !== pmt.plan?.name || pmt.previous_billing_cycle !== pmt.billing_cycle)"
+                                        class="text-[10px] text-slate-400"
+                                    >
+                                        From {{ pmt.previous_plan_name }} ({{ pmt.previous_billing_cycle || 'monthly' }})
+                                    </div>
                                 </td>
                                 <td class="py-3 px-4 font-bold text-slate-900 whitespace-nowrap">
                                     <CurrencyDisplay :amount="pmt.amount_bdt" />
@@ -320,8 +383,8 @@ function paymentStatusClass(status) {
             title="Approve Subscription Payment"
             variant="warning"
             icon="info"
-            :item-name="approvingPayment ? `${approvingPayment.payment_number} • ৳${approvingPayment.amount} • TrxID: ${approvingPayment.trx_id}` : ''"
-            :message="`Approve subscription payment for ${approvingPayment?.team?.name || 'Tenant'}? This will immediately activate or extend their workspace subscription.`"
+            :item-name="approvingPayment ? `${approvingPayment.payment_number} • ৳${Math.round(approvingPayment.amount_bdt ?? approvingPayment.amount ?? 0).toLocaleString()} • TrxID: ${approvingPayment.trx_id}` : ''"
+            :message="`Approve subscription payment for ${approvingPayment?.team?.name || 'Tenant'}? This will immediately activate ${approvingPayment?.plan?.name || 'the requested plan'} (${approvingPayment?.billing_cycle || 'monthly'}) on their Tenant Workspace.`"
             confirm-text="Approve Payment"
             :processing="isApprovingPayment"
             @confirm="executeApprovePayment"

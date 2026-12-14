@@ -84,6 +84,7 @@ function updateSelectedOrder() {
             barcode: item.product?.barcode || '',
             sku: item.product?.sku || '',
             product_name: item.product?.name || `Product #${item.product_id}`,
+            size_style: item.product?.size_style || '',
             quantity: item.quantity,
             verified_count: 0,
         }));
@@ -230,7 +231,7 @@ class="w-full text-xs px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl f
                         >
                             <div class="space-y-0.5">
                                 <div class="font-medium text-slate-900 text-sm">
-                                    {{ item.product_name }}
+                                    {{ item.product_name }}<span v-if="item.size_style" class="text-slate-500 font-normal text-xs"> / {{ item.size_style }}</span>
                                 </div>
                                 <span v-if="item.verified_count > 0" class="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold" :class="item.verified_count >= item.quantity ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'">
                                     ✓ {{ item.verified_count }} / {{ item.quantity }} Scanned & Verified

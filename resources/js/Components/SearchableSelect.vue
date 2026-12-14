@@ -1,432 +1,325 @@
 <script setup>
-import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
+import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';
 
 const props = defineProps({
-    modelValue: {
-        type: [String, Number, Object, null],
-        default: '',
-    },
-    options: {
-        type: Array,
-        default: () => [],
-    },
-    valueKey: {
-        type: String,
-        default: 'id',
-    },
-    labelKey: {
-        type: String,
-        default: 'name',
-    },
-    sublabelKey: {
-        type: String,
-        default: '',
-    },
-    groupKey: {
-        type: String,
-        default: '',
-    },
-    placeholder: {
-        type: String,
-        default: '',
-    },
-    searchPlaceholder: {
-        type: String,
-        default: '',
-    },
-    disabled: {
-        type: Boolean,
-        default: false,
-    },
-    required: {
-        type: Boolean,
-        default: false,
-    },
-    clearable: {
-        type: Boolean,
-        default: true,
-    },
-    error: {
-        type: String,
-        default: '',
-    },
-    size: {
-        type: String,
-        default: 'normal', // 'compact' | 'normal'
-    },
+    modelValue: { type: [String, Number], default: '' },
+    options: { type: Array, default: () => [] },
+    placeholder: { type: String, default: 'Type to search...' },
+    emptyText: { type: String, default: 'No matching option found' },
+    required: { type: Boolean, default: false },
+    allowClear: { type: Boolean, default: true },
+    quickAddLabel: { type: String, default: '' },
 });
 
-const emit = defineEmits(['update:modelValue', 'change']);
+const emit = defineEmits(['update:modelValue', 'change', 'advance', 'quick-add']);
 
-const containerRef = ref(null);
-const searchInputRef = ref(null);
+const rootRef = ref(null);
+const inputRef = ref(null);
 const listRef = ref(null);
-const dropdownPanelRef = ref(null);
-
 const isOpen = ref(false);
-const searchQuery = ref('');
-const highlightedIndex = ref(-1);
-const coords = ref({ top: 0, bottom: 0, left: 0, width: 0 });
-const placement = ref('bottom'); // 'bottom' | 'top'
+const query = ref('');
+const isTyping = ref(false);
+const highlightedIndex = ref(0);
 
-// Normalize incoming options into a unified format
-const normalizedOptions = computed(() => {
-    return (props.options || []).map((opt, idx) => {
-        if (typeof opt !== 'object' || opt === null) {
-            return {
-                raw: opt,
-                value: opt,
-                label: String(opt),
-                sublabel: '',
-                group: '',
-                index: idx,
-            };
-        }
-
-        const value = opt.value !== undefined ? opt.value : (opt[props.valueKey] !== undefined ? opt[props.valueKey] : opt.id);
-        const label = opt.label !== undefined ? opt.label : (opt[props.labelKey] !== undefined ? opt[props.labelKey] : (opt.name || opt.title || String(value)));
-        
-        let sublabel = '';
-        if (opt.sublabel !== undefined) {
-            sublabel = opt.sublabel;
-        } else if (props.sublabelKey && opt[props.sublabelKey]) {
-            sublabel = opt[props.sublabelKey];
-        }
-
-        const group = opt.group !== undefined ? opt.group : (props.groupKey && opt[props.groupKey] ? opt[props.groupKey] : '');
-
-        return {
-            raw: opt,
-            value,
-            label: String(label ?? ''),
-            sublabel: String(sublabel ?? ''),
-            group: String(group ?? ''),
-            index: idx,
-        };
-    });
-});
-
-// Currently selected option object
 const selectedOption = computed(() => {
-    if (props.modelValue === null || props.modelValue === undefined || props.modelValue === '') {
+    if (props.modelValue === '' || props.modelValue === null || props.modelValue === undefined) {
         return null;
     }
-    return normalizedOptions.value.find(opt => String(opt.value) === String(props.modelValue)) || null;
+    return props.options.find((opt) => String(opt.value) === String(props.modelValue)) || null;
 });
 
-// Filtered options based on search query
+const displayValue = computed(() => {
+    if (isTyping.value) return query.value;
+    return selectedOption.value ? selectedOption.value.label : '';
+});
+
 const filteredOptions = computed(() => {
-    const q = searchQuery.value.trim().toLowerCase();
-    if (!q) {
-        return normalizedOptions.value;
-    }
-    return normalizedOptions.value.filter(opt => {
-        const inLabel = opt.label.toLowerCase().includes(q);
-        const inSublabel = opt.sublabel.toLowerCase().includes(q);
-        const inGroup = opt.group.toLowerCase().includes(q);
-        return inLabel || inSublabel || inGroup;
-    });
-});
+    const q = query.value.trim().toLowerCase();
+    if (!isTyping.value || !q) return props.options;
 
-// Grouped filtered options (if groupKey or group present)
-const hasGroups = computed(() => {
-    return normalizedOptions.value.some(opt => Boolean(opt.group));
-});
+    const startsMatches = [];
+    const wordStartsMatches = [];
+    const containsMatches = [];
 
-const groupedOptions = computed(() => {
-    if (!hasGroups.value) {
-        return [{ group: null, items: filteredOptions.value }];
-    }
-    const groupsMap = new Map();
-    filteredOptions.value.forEach(opt => {
-        const gName = opt.group || 'Other';
-        if (!groupsMap.has(gName)) {
-            groupsMap.set(gName, []);
+    for (const opt of props.options) {
+        const label = String(opt.label || '').toLowerCase();
+        const meta = String(opt.meta || '').toLowerCase();
+        const searchStr = String(opt.searchText || `${label} ${meta}`).toLowerCase();
+
+        if (label.startsWith(q) || meta.startsWith(q)) {
+            startsMatches.push(opt);
+        } else if (
+            label.split(/[\s\-_/]+/).some((w) => w.startsWith(q)) ||
+            meta.split(/[\s\-_/]+/).some((w) => w.startsWith(q))
+        ) {
+            wordStartsMatches.push(opt);
+        } else if (searchStr.includes(q)) {
+            containsMatches.push(opt);
         }
-        groupsMap.get(gName).push(opt);
-    });
+    }
 
-    return Array.from(groupsMap.entries()).map(([group, items]) => ({
-        group,
-        items,
-    }));
+    return [...startsMatches, ...wordStartsMatches, ...containsMatches];
 });
 
-function updatePosition() {
-    if (!containerRef.value) return;
-    const rect = containerRef.value.getBoundingClientRect();
-    if (rect.width === 0 && rect.height === 0) return;
-
-    const estHeight = 260;
-    const spaceBelow = window.innerHeight - rect.bottom;
-    const spaceAbove = rect.top;
-
-    if (spaceBelow < estHeight && spaceAbove > spaceBelow) {
-        placement.value = 'top';
-    } else {
-        placement.value = 'bottom';
+watch(filteredOptions, (list) => {
+    if (highlightedIndex.value >= list.length) {
+        highlightedIndex.value = Math.max(0, list.length - 1);
     }
+});
 
-    const minW = Math.max(rect.width, 240);
-    const width = Math.min(minW, window.innerWidth - 16);
-
-    let left = rect.left;
-    if (left + width > window.innerWidth - 8) {
-        left = Math.max(8, window.innerWidth - 8 - width);
+watch(
+    () => props.modelValue,
+    () => {
+        if (!isTyping.value) {
+            query.value = selectedOption.value ? selectedOption.value.label : '';
+        }
     }
-    left = Math.max(8, left);
-
-    coords.value = {
-        top: Math.round(rect.bottom + 4),
-        bottom: Math.round(window.innerHeight - rect.top + 4),
-        left: Math.round(left),
-        width: Math.round(width),
-    };
-}
+);
 
 function openDropdown() {
-    if (props.disabled) return;
-    updatePosition();
     isOpen.value = true;
-    searchQuery.value = '';
-    highlightedIndex.value = -1;
-    nextTick(() => {
-        updatePosition();
-        searchInputRef.value?.focus();
-    });
+    const currentIdx = filteredOptions.value.findIndex(
+        (opt) => String(opt.value) === String(props.modelValue)
+    );
+    highlightedIndex.value = currentIdx >= 0 ? currentIdx : 0;
 }
 
 function closeDropdown() {
     isOpen.value = false;
-    searchQuery.value = '';
-    highlightedIndex.value = -1;
+    isTyping.value = false;
+    query.value = selectedOption.value ? selectedOption.value.label : '';
 }
 
-function toggleDropdown() {
-    if (isOpen.value) {
-        closeDropdown();
-    } else {
-        openDropdown();
+function handleFocus(e) {
+    openDropdown();
+    nextTick(() => {
+        e.target?.select?.();
+    });
+}
+
+function handleInput(e) {
+    query.value = e.target.value;
+    isTyping.value = true;
+    isOpen.value = true;
+    highlightedIndex.value = 0;
+    if (query.value.trim() === '' && props.allowClear) {
+        emit('update:modelValue', '');
+        emit('change', '');
     }
 }
 
-function selectOption(option) {
-    emit('update:modelValue', option.value);
-    emit('change', option.raw);
-    closeDropdown();
+function selectOption(opt, shouldAdvance = false, shiftKey = false) {
+    if (!opt) return;
+    emit('update:modelValue', opt.value);
+    emit('change', opt.value);
+    isTyping.value = false;
+    query.value = opt.label;
+    isOpen.value = false;
+    if (shouldAdvance) {
+        nextTick(() => {
+            emit('advance', { shiftKey, sourceEl: inputRef.value });
+        });
+    }
 }
 
-function clearSelection(e) {
-    e.stopPropagation();
+function clearSelection() {
     emit('update:modelValue', '');
-    emit('change', null);
-}
-
-function onKeyDown(e) {
-    if (!isOpen.value) {
-        if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            openDropdown();
-        }
-        return;
-    }
-
-    const items = filteredOptions.value;
-    if (e.key === 'Escape') {
-        e.preventDefault();
-        closeDropdown();
-    } else if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        if (items.length === 0) return;
-        highlightedIndex.value = (highlightedIndex.value + 1) % items.length;
-        scrollHighlightedIntoView();
-    } else if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        if (items.length === 0) return;
-        highlightedIndex.value = (highlightedIndex.value - 1 + items.length) % items.length;
-        scrollHighlightedIntoView();
-    } else if (e.key === 'Enter') {
-        e.preventDefault();
-        if (highlightedIndex.value >= 0 && highlightedIndex.value < items.length) {
-            selectOption(items[highlightedIndex.value]);
-        } else if (items.length === 1) {
-            selectOption(items[0]);
-        }
-    }
+    emit('change', '');
+    query.value = '';
+    isTyping.value = true;
+    isOpen.value = true;
+    highlightedIndex.value = 0;
+    nextTick(() => {
+        inputRef.value?.focus();
+    });
 }
 
 function scrollHighlightedIntoView() {
     nextTick(() => {
-        const el = listRef.value?.querySelector(`[data-index="${highlightedIndex.value}"]`);
-        if (el) {
-            el.scrollIntoView({ block: 'nearest' });
-        }
+        const listEl = listRef.value;
+        if (!listEl) return;
+        const activeEl = listEl.querySelector(`[data-option-idx="${highlightedIndex.value}"]`);
+        activeEl?.scrollIntoView?.({ block: 'nearest' });
     });
 }
 
-function handleClickOutside(e) {
-    if (!isOpen.value) return;
-    const inTrigger = containerRef.value && containerRef.value.contains(e.target);
-    const inDropdown = dropdownPanelRef.value && dropdownPanelRef.value.contains(e.target);
-    if (!inTrigger && !inDropdown) {
+function handleKeyDown(e) {
+    if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (!isOpen.value) {
+            openDropdown();
+            return;
+        }
+        if (filteredOptions.value.length > 0) {
+            highlightedIndex.value = (highlightedIndex.value + 1) % filteredOptions.value.length;
+            scrollHighlightedIntoView();
+        }
+        return;
+    }
+
+    if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (!isOpen.value) {
+            openDropdown();
+            return;
+        }
+        if (filteredOptions.value.length > 0) {
+            highlightedIndex.value =
+                (highlightedIndex.value - 1 + filteredOptions.value.length) % filteredOptions.value.length;
+            scrollHighlightedIntoView();
+        }
+        return;
+    }
+
+    if (e.key === 'Escape') {
+        if (isOpen.value) {
+            e.preventDefault();
+            e.stopPropagation();
+            closeDropdown();
+        }
+        return;
+    }
+
+    if (e.key === 'Tab') {
+        if (isOpen.value && isTyping.value && filteredOptions.value.length > 0) {
+            selectOption(filteredOptions.value[highlightedIndex.value] || filteredOptions.value[0], false);
+        } else {
+            closeDropdown();
+        }
+        return;
+    }
+
+    if (e.key === 'Enter' || e.code === 'NumpadEnter') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (isOpen.value && filteredOptions.value.length > 0) {
+            const pick = filteredOptions.value[highlightedIndex.value] || filteredOptions.value[0];
+            if (isTyping.value || !selectedOption.value || String(pick.value) !== String(props.modelValue)) {
+                selectOption(pick, true, e.shiftKey);
+                return;
+            }
+        }
+        closeDropdown();
+        emit('advance', { shiftKey: e.shiftKey, sourceEl: inputRef.value });
+    }
+}
+
+function handleOutsideMouseDown(e) {
+    if (rootRef.value && !rootRef.value.contains(e.target)) {
         closeDropdown();
     }
 }
 
-function handleScrollOrResize(e) {
-    if (!isOpen.value) return;
-    if (e && dropdownPanelRef.value && dropdownPanelRef.value.contains(e.target)) return;
-    updatePosition();
+function handleQuickAddClick() {
+    const typed = isTyping.value ? query.value.trim() : '';
+    closeDropdown();
+    emit('quick-add', typed);
 }
 
 onMounted(() => {
-    document.addEventListener('mousedown', handleClickOutside);
-    window.addEventListener('scroll', handleScrollOrResize, true);
-    window.addEventListener('resize', handleScrollOrResize);
+    document.addEventListener('mousedown', handleOutsideMouseDown);
 });
 
-onUnmounted(() => {
-    document.removeEventListener('mousedown', handleClickOutside);
-    window.removeEventListener('scroll', handleScrollOrResize, true);
-    window.removeEventListener('resize', handleScrollOrResize);
+onBeforeUnmount(() => {
+    document.removeEventListener('mousedown', handleOutsideMouseDown);
+});
+
+defineExpose({
+    focus: () => inputRef.value?.focus(),
 });
 </script>
 
 <template>
-    <div ref="containerRef" class="relative w-full text-left" @keydown="onKeyDown">
-        <!-- Trigger Button -->
-        <button
-            type="button"
-            :disabled="disabled"
-            @click="toggleDropdown"
-            class="w-full flex items-center justify-between transition-all outline-hidden border bg-white min-w-0"
-            :class="[
-                size === 'compact' ? 'px-2.5 h-[34px] min-h-[34px] max-h-[34px] text-xs rounded-lg' : 'px-3 h-[38px] min-h-[38px] max-h-[38px] text-xs rounded-xl',
-                error ? 'border-rose-300 focus:border-rose-500 focus:ring-1 focus:ring-rose-500' : 'border-slate-200 hover:border-slate-300 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500',
-                disabled ? 'bg-slate-100 cursor-not-allowed text-slate-400' : 'cursor-pointer text-slate-800'
-            ]"
-        >
-            <div class="truncate flex-1 min-w-0 pr-1 text-left whitespace-nowrap">
-                <span v-if="selectedOption" class="font-medium truncate block">
-                    {{ selectedOption.label }}
-                    <span v-if="selectedOption.sublabel" class="text-slate-400 text-[11px] ml-1 font-normal">
-                        ({{ selectedOption.sublabel }})
-                    </span>
-                </span>
-                <span v-else class="text-slate-400 truncate block">
-                    {{ placeholder }}
-                </span>
-            </div>
+    <div ref="rootRef" class="relative">
+        <div class="relative flex items-center">
+            <input
+                ref="inputRef"
+                type="text"
+                :value="displayValue"
+                :placeholder="placeholder"
+                :required="required && !selectedOption"
+                autocomplete="off"
+                data-searchable-select="true"
+                @focus="handleFocus"
+                @input="handleInput"
+                @keydown="handleKeyDown"
+                class="w-full pl-2.5 pr-12 py-2 bg-white border border-slate-200 rounded-lg text-xs text-slate-800 font-medium placeholder-slate-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none"
+            />
 
-            <div class="flex items-center gap-1 shrink-0 text-slate-400">
-                <!-- Clear Button -->
-                <span
-                    v-if="clearable && selectedOption && !disabled"
-                    @click.stop="clearSelection"
-                    class="p-0.5 hover:text-slate-600 rounded transition shrink-0"
+            <div class="absolute right-1.5 flex items-center gap-0.5">
+                <button
+                    v-if="allowClear && (selectedOption || (isTyping && query))"
+                    type="button"
+                    tabindex="-1"
+                    @mousedown.prevent="clearSelection"
                     title="Clear selection"
+                    class="p-1 text-slate-400 hover:text-slate-600 rounded cursor-pointer"
                 >
-                    <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                    <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
                     </svg>
-                </span>
-
-                <!-- Chevron Icon -->
-                <svg
-                    class="w-4 h-4 transition-transform duration-150"
-                    :class="isOpen ? 'rotate-180 text-indigo-600' : 'text-slate-400'"
-                    fill="none"
-                    viewBox="0 0 24 24"
-                    stroke="currentColor"
+                </button>
+                <button
+                    type="button"
+                    tabindex="-1"
+                    @mousedown.prevent="isOpen ? closeDropdown() : (inputRef?.focus(), openDropdown())"
+                    title="Toggle options"
+                    class="p-1 text-slate-400 hover:text-slate-600 rounded cursor-pointer"
                 >
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
-                </svg>
+                    <svg
+                        class="w-3.5 h-3.5 transition-transform"
+                        :class="isOpen ? 'rotate-180' : ''"
+                        fill="none"
+                        viewBox="0 0 24 24"
+                        stroke="currentColor"
+                        stroke-width="2"
+                    >
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
+                    </svg>
+                </button>
             </div>
-        </button>
+        </div>
 
-        <!-- Dropdown Panel (Teleported to body to prevent table overflow clipping and z-index overlap) -->
-        <teleport to="body">
-            <div
-                v-if="isOpen"
-                ref="dropdownPanelRef"
-                class="fixed z-[99999] bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-100"
-                :style="{
-                    top: placement === 'bottom' ? `${coords.top}px` : 'auto',
-                    bottom: placement === 'top' ? `${coords.bottom}px` : 'auto',
-                    left: `${coords.left}px`,
-                    width: `${coords.width}px`,
-                }"
-                @keydown="onKeyDown"
-            >
-                <!-- Search Input Box -->
-                <div class="p-2 border-b border-slate-100 bg-slate-50/70">
-                    <div class="relative">
-                        <svg class="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-                        </svg>
-                        <input
-                            ref="searchInputRef"
-                            v-model="searchQuery"
-                            type="text"
-                            class="w-full pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 outline-hidden placeholder:text-slate-400"
-                            @click.stop
-                        />
-                    </div>
-                </div>
+        <!-- Dropdown Panel -->
+        <div
+            v-if="isOpen"
+            ref="listRef"
+            class="absolute left-0 right-0 mt-1 max-h-52 overflow-y-auto bg-white border border-slate-200 rounded-lg shadow-lg z-40 py-1 text-xs"
+        >
+            <template v-if="filteredOptions.length > 0">
+                <button
+                    v-for="(opt, idx) in filteredOptions"
+                    :key="opt.value"
+                    type="button"
+                    tabindex="-1"
+                    :data-option-idx="idx"
+                    @mousedown.prevent="selectOption(opt, false)"
+                    @mouseenter="highlightedIndex = idx"
+                    class="w-full px-3 py-2 text-left flex items-center justify-between gap-2 transition-colors cursor-pointer"
+                    :class="[
+                        idx === highlightedIndex ? 'bg-indigo-50 text-indigo-900' : 'text-slate-700 hover:bg-slate-50',
+                        String(opt.value) === String(modelValue) ? 'font-bold' : 'font-medium',
+                    ]"
+                >
+                    <span class="truncate">{{ opt.label }}</span>
+                    <span v-if="opt.meta" class="font-mono text-[11px] text-slate-400 shrink-0">
+                        {{ opt.meta }}
+                    </span>
+                </button>
+            </template>
 
-                <!-- Options List -->
-                <div ref="listRef" class="max-h-56 overflow-y-auto divide-y divide-slate-50 py-1">
-                    <template v-if="filteredOptions.length > 0">
-                        <template v-for="grp in groupedOptions" :key="grp.group || 'all'">
-                            <!-- Group Header -->
-                            <div
-                                v-if="grp.group"
-                                class="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400 bg-slate-50/80 sticky top-0 backdrop-blur-xs z-10"
-                            >
-                                {{ grp.group }}
-                            </div>
-
-                            <!-- Group Items -->
-                            <div
-                                v-for="opt in grp.items"
-                                :key="String(opt.value)"
-                                :data-index="filteredOptions.indexOf(opt)"
-                                @click="selectOption(opt)"
-                                class="px-3 py-2 text-xs flex items-center justify-between cursor-pointer transition-colors"
-                                :class="[
-                                    String(opt.value) === String(modelValue) ? 'bg-indigo-50/80 text-indigo-900 font-semibold' : 'text-slate-700 hover:bg-slate-50',
-                                    filteredOptions.indexOf(opt) === highlightedIndex ? 'bg-indigo-50 text-indigo-900' : ''
-                                ]"
-                            >
-                                <div class="truncate flex-1 pr-2">
-                                    <div class="truncate">{{ opt.label }}</div>
-                                    <div v-if="opt.sublabel" class="text-[11px] text-slate-400 font-normal truncate mt-0.5">
-                                        {{ opt.sublabel }}
-                                    </div>
-                                </div>
-
-                                <svg
-                                    v-if="String(opt.value) === String(modelValue)"
-                                    class="w-4 h-4 text-indigo-600 shrink-0"
-                                    fill="none"
-                                    viewBox="0 0 24 24"
-                                    stroke="currentColor"
-                                >
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
-                                </svg>
-                            </div>
-                        </template>
-                    </template>
-
-                    <!-- Empty State -->
-                    <div v-else class="px-4 py-6 text-center text-xs text-slate-400">
-                        No results found for "<span class="font-semibold text-slate-600">{{ searchQuery }}</span>"
-                    </div>
-                </div>
+            <div v-else class="px-3 py-2.5 text-center text-slate-500">
+                <p class="text-[11px]">{{ emptyText }}</p>
+                <button
+                    v-if="quickAddLabel"
+                    type="button"
+                    tabindex="-1"
+                    @mousedown.prevent="handleQuickAddClick"
+                    class="mt-1.5 text-xs font-semibold text-indigo-600 hover:text-indigo-800 cursor-pointer"
+                >
+                    + {{ quickAddLabel }}
+                </button>
             </div>
-        </teleport>
-
-        <!-- Optional Error Message -->
-        <p v-if="error" class="text-xs text-rose-500 mt-1">{{ error }}</p>
+        </div>
     </div>
 </template>

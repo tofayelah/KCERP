@@ -340,7 +340,7 @@ function submitImport() {
                                 type="text" 
                                 v-model="search" 
                                 @keyup.enter="applyFilters"
-                                placeholder="Search by name, SKU, or scan barcode (USB Gun or Camera)..."
+                                placeholder="Search by name, Size SL / Style, SKU, or scan barcode..."
                                 class="w-full pl-9 pr-4 py-2 rounded-xl text-xs border border-slate-200 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all placeholder:text-slate-400 placeholder:text-xs"
                             />
                             <svg class="w-4 h-4 text-slate-400 absolute left-3 top-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -470,7 +470,7 @@ function submitImport() {
                     <table class="w-full text-left text-xs min-w-[750px]">
                         <thead>
                             <tr class="bg-slate-50/80 border-b border-slate-200 text-slate-500 uppercase text-[10px] font-bold">
-                                <th class="py-3 px-4 whitespace-nowrap">Product & SKU</th>
+                                <th class="py-3 px-4 whitespace-nowrap">Item / Size SL / Style</th>
                                 <th class="py-3 px-4 whitespace-nowrap">Brand/Category</th>
                                 <th class="py-3 px-4 text-right whitespace-nowrap">Cost (COGS)</th>
                                 <th class="py-3 px-4 text-right whitespace-nowrap">Selling Price</th>
@@ -481,7 +481,7 @@ function submitImport() {
                         </thead>
                         <tbody class="divide-y divide-slate-100">
                             <tr v-for="prod in displayedProducts" :key="prod.id" class="hover:bg-slate-50/70 transition-colors">
-                                <!-- Product & SKU -->
+                                <!-- Item / Size SL / Style -->
                                 <td class="py-3.5 px-4">
                                     <div class="flex items-center gap-3">
                                         <div class="w-10 h-10 rounded-lg bg-slate-100 border border-slate-200/80 flex items-center justify-center overflow-hidden shrink-0">
@@ -491,7 +491,9 @@ function submitImport() {
                                             </svg>
                                         </div>
                                         <div>
-                                            <div class="font-bold text-slate-900 text-sm leading-tight max-w-[200px] lg:max-w-[280px] truncate" :title="prod.name">{{ prod.name }}</div>
+                                            <div class="font-bold text-slate-900 text-sm leading-tight max-w-[220px] lg:max-w-[300px] truncate" :title="`${prod.name}${prod.size_style ? ` / ${prod.size_style}` : ''}`">
+                                                {{ prod.name }}<span v-if="prod.size_style" class="text-slate-500 font-normal text-xs"> / {{ prod.size_style }}</span>
+                                            </div>
                                             <div class="flex items-center gap-2 mt-1">
                                                 <span class="font-mono text-indigo-600 font-semibold text-[11px] bg-indigo-50 px-1.5 py-0.5 rounded whitespace-nowrap">
                                                     {{ prod.sku }}
@@ -635,7 +637,10 @@ function submitImport() {
                         <h2 class="text-base font-bold text-slate-900">
                             Warehouse Distribution: {{ inspectedProduct?.name }}
                         </h2>
-                        <p class="text-xs text-slate-500 font-mono">SKU: {{ inspectedProduct?.sku }}</p>
+                        <p class="text-xs text-slate-500">
+                            <span v-if="inspectedProduct?.size_style">{{ inspectedProduct.size_style }} · </span>
+                            <span class="font-mono">SKU: {{ inspectedProduct?.sku }}</span>
+                        </p>
                     </div>
                     <button @click="isInspectModalOpen = false" class="text-slate-400 hover:text-slate-600">
                         <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">

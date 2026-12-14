@@ -27,7 +27,8 @@ const form = useForm({
     notes: props.challan.notes || '',
     items: (props.challan.items || []).map(item => ({
         product_id: item.product_id,
-        product_name: item.product?.name || `Product #${item.product_id}`,
+        product_name: item.product?.name || item.product_name || `Product #${item.product_id}`,
+        size_style: item.size_style || item.product?.size_style || '',
         product_code: item.product?.sku || item.product?.code || '',
         quantity: Number(item.quantity) || 1,
         packaging_description: item.packaging_description || '',
@@ -174,7 +175,7 @@ function submit() {
                                 <thead>
                                     <tr class="bg-slate-50/90 border-b border-slate-200 text-slate-500 uppercase text-[10px] font-bold">
                                         <th class="py-3 px-4">#</th>
-                                        <th class="py-3 px-4">Product &amp; SKU</th>
+                                        <th class="py-3 px-4">Item / Size SL / Style</th>
                                         <th class="py-3 px-4 w-36 text-center">Dispatch Qty</th>
                                         <th class="py-3 px-4">Packaging / Container</th>
                                         <th class="py-3 px-4 text-right">Action</th>
@@ -184,8 +185,10 @@ function submit() {
                                     <tr v-for="(item, idx) in form.items" :key="idx" class="hover:bg-slate-50/60 transition">
                                         <td class="py-3 px-4 text-slate-400 font-mono text-[11px]">{{ idx + 1 }}</td>
                                         <td class="py-3 px-4">
-                                            <div class="font-bold text-slate-900 text-xs">{{ item.product_name }}</div>
-                                            <div v-if="item.product_code" class="text-[11px] font-mono text-slate-400 mt-0.5">
+                                            <div class="font-bold text-slate-900 text-xs">
+                                                {{ item.product_name }}<span v-if="item.size_style" class="text-slate-500 font-normal"> / {{ item.size_style }}</span>
+                                            </div>
+                                            <div v-if="item.product_code" class="text-[10px] font-mono text-slate-400 mt-0.5">
                                                 SKU: {{ item.product_code }}
                                             </div>
                                         </td>

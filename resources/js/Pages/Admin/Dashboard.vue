@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, watch } from 'vue';
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue';
 import { Head, Link, router, useForm } from '@inertiajs/vue3';
 import AppLayout from '@/Layouts/AppLayout.vue';
 import Modal from '@/Components/Modal.vue';
@@ -284,6 +284,147 @@ function executeDeleteTenant() {
         },
     });
 }
+
+// -------------------------------------------------------------
+// Action 3: Inline Approve / Reject Plan & Cycle Payment Request
+// -------------------------------------------------------------
+const approvingRequest = ref(null);
+const approvingTenantName = ref('');
+const isApprovingRequest = ref(false);
+
+function confirmApprovePlanRequest(tenant, request) {
+    if (!request) return;
+    approvingTenantName.value = tenant?.name || 'Tenant Workspace';
+    approvingRequest.value = request;
+}
+
+function executeApprovePlanRequest() {
+    if (!approvingRequest.value) return;
+    isApprovingRequest.value = true;
+    router.post(
+        route('admin.payments.approve', approvingRequest.value.payment_id || approvingRequest.value.id),
+        { redirect_to: '/admin' },
+        {
+            preserveScroll: true,
+            only: ['tenants', 'metrics', 'flash', 'cloud_sync'],
+            onSuccess: (page) => {
+                isManageModalOpen.value = false;
+                scheduleCloudSync(page?.props?.cloud_sync, { immediate: true, forcePush: true });
+            },
+            onFinish: () => {
+                isApprovingRequest.value = false;
+                approvingRequest.value = null;
+                approvingTenantName.value = '';
+            },
+        }
+    );
+}
+
+const isRejectRequestModalOpen = ref(false);
+const rejectingRequest = ref(null);
+const rejectingTenantName = ref('');
+const rejectRequestForm = useForm({
+    rejection_reason: '',
+    redirect_to: '/admin',
+});
+
+function openRejectPlanRequest(tenant, request) {
+    if (!request) return;
+    rejectingTenantName.value = tenant?.name || 'Tenant Workspace';
+    rejectingRequest.value = request;
+    rejectRequestForm.rejection_reason = '';
+    rejectRequestForm.redirect_to = '/admin';
+    rejectRequestForm.clearErrors();
+    isRejectRequestModalOpen.value = true;
+}
+
+function submitRejectPlanRequest() {
+    if (!rejectingRequest.value) return;
+    rejectRequestForm.post(
+        route('admin.payments.reject', rejectingRequest.value.payment_id || rejectingRequest.value.id),
+        {
+            preserveScroll: true,
+            only: ['tenants', 'metrics', 'flash', 'cloud_sync'],
+            onSuccess: (page) => {
+                isRejectRequestModalOpen.value = false;
+                isManageModalOpen.value = false;
+                rejectingRequest.value = null;
+                rejectingTenantName.value = '';
+                scheduleCloudSync(page?.props?.cloud_sync, { immediate: true, forcePush: true });
+            },
+        }
+    );
+}
+
+function showPendingRequestsOnly() {
+    status.value = 'pending_request';
+    applyFilter();
+}
+
+function formatCycleLabel(cycle) {
+    return cycle === 'yearly' ? 'Yearly' : 'Monthly';
+}
+
+// Keep managingTenant synced when tenants reload
+watch(
+    () => props.tenants?.data,
+    (list) => {
+        if (!managingTenant.value || !Array.isArray(list)) return;
+        const fresh = list.find((t) => t.id === managingTenant.value.id);
+        if (fresh) managingTenant.value = fresh;
+    }
+);
+
+// Auto-refresh Tenant Workspaces when returning to tab or periodically so incoming Plan & Cycle payment requests appear automatically
+let refreshTimer = null;
+let isAutoRefreshing = false;
+
+function hasAnyModalOpen() {
+    return Boolean(
+        isCreateModalOpen.value ||
+        isManageModalOpen.value ||
+        togglingTenant.value ||
+        switchingTenant.value ||
+        deletingTenant.value ||
+        approvingRequest.value ||
+        isRejectRequestModalOpen.value
+    );
+}
+
+function refreshTenantWorkspaces() {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (isAutoRefreshing || hasAnyModalOpen()) return;
+    isAutoRefreshing = true;
+    router.reload({
+        only: ['tenants', 'metrics', 'cloud_sync'],
+        preserveScroll: true,
+        preserveState: true,
+        onFinish: () => {
+            isAutoRefreshing = false;
+        },
+    });
+}
+
+function handleVisibilityChange() {
+    if (typeof document !== 'undefined' && !document.hidden) {
+        refreshTenantWorkspaces();
+    }
+}
+
+onMounted(() => {
+    window.addEventListener('focus', refreshTenantWorkspaces);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    refreshTimer = window.setInterval(refreshTenantWorkspaces, 15000);
+});
+
+onUnmounted(() => {
+    window.removeEventListener('focus', refreshTenantWorkspaces);
+    document.removeEventListener('visibilitychange', handleVisibilityChange);
+    if (refreshTimer) {
+        clearInterval(refreshTimer);
+        refreshTimer = null;
+    }
+});
 </script>
 
 <template>
@@ -344,6 +485,43 @@ function executeDeleteTenant() {
                 </button>
             </div>
 
+            <!-- Pending Plan & Cycle Change Payment Requests Banner -->
+            <div
+                v-if="Number(metrics?.pending_payments || 0) > 0"
+                class="bg-amber-50/90 border border-amber-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+                <div class="flex items-start gap-3">
+                    <div class="w-9 h-9 rounded-xl bg-amber-100 border border-amber-200 text-amber-700 flex items-center justify-center shrink-0">
+                        <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                        </svg>
+                    </div>
+                    <div class="space-y-0.5">
+                        <p class="text-xs font-extrabold text-amber-950">
+                            {{ metrics.pending_payments }} Pending Plan &amp; Cycle Change Payment {{ metrics.pending_payments === 1 ? 'Request' : 'Requests' }}
+                        </p>
+                        <p class="text-[11px] text-amber-800/90">
+                            Tenants with pending subscription payments are highlighted at the top of Tenant Workspaces. Approve directly on the card or in Payment Verification Hub.
+                        </p>
+                    </div>
+                </div>
+                <div class="flex items-center gap-2 shrink-0">
+                    <button
+                        type="button"
+                        @click="showPendingRequestsOnly"
+                        class="px-3 py-2 text-xs font-bold text-amber-900 bg-white hover:bg-amber-100 border border-amber-300 rounded-xl transition cursor-pointer"
+                    >
+                        Show Pending Only
+                    </button>
+                    <Link
+                        :href="route('admin.payments.index')"
+                        class="px-3.5 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-xl shadow-xs transition"
+                    >
+                        Payment Hub &rarr;
+                    </Link>
+                </div>
+            </div>
+
             <!-- Platform System Metrics -->
             <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3.5">
                 <div class="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs">
@@ -399,6 +577,7 @@ function executeDeleteTenant() {
                         class="w-full sm:w-auto py-2 pl-3 pr-8 text-xs bg-slate-50/70 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500 focus:border-indigo-500"
                     >
                         <option value="">{{ t('All Statuses') }}</option>
+                        <option value="pending_request">Pending Plan Requests</option>
                         <option value="active">{{ t('Active Only') }}</option>
                         <option value="suspended">{{ t('Suspended Only') }}</option>
                     </select>
@@ -437,7 +616,10 @@ function executeDeleteTenant() {
                 <div
                     v-for="tenant in tenants.data"
                     :key="tenant.id"
-                    class="bg-white p-5 rounded-3xl border border-slate-200/80 shadow-xs flex flex-col justify-between space-y-4 hover:shadow-md transition"
+                    :class="[
+                        'bg-white p-5 rounded-3xl border shadow-xs flex flex-col justify-between space-y-4 hover:shadow-md transition',
+                        tenant.pending_plan_request ? 'border-amber-300 ring-2 ring-amber-100/80' : 'border-slate-200/80'
+                    ]"
                 >
                     <div class="space-y-3">
                         <!-- Top Header with Status & Plan Badge -->
@@ -472,6 +654,63 @@ function executeDeleteTenant() {
                                     {{ tenant.subscription_info?.days_remaining }}d {{ t('left') }}
                                 </span>
                             </div>
+                        </div>
+
+                        <!-- Pending Plan & Cycle Change Payment Request -->
+                        <div
+                            v-if="tenant.pending_plan_request"
+                            class="p-3 rounded-2xl bg-amber-50/90 border border-amber-200 space-y-2.5 text-xs"
+                        >
+                            <div class="flex items-center justify-between gap-2">
+                                <span class="inline-flex items-center gap-1.5 text-[10px] font-extrabold uppercase tracking-wider text-amber-800">
+                                    <span class="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>
+                                    Plan &amp; Cycle Request
+                                </span>
+                                <span class="font-mono font-extrabold text-amber-950 text-[11px]">
+                                    ৳{{ Math.round(tenant.pending_plan_request.amount_bdt || 0).toLocaleString() }}
+                                </span>
+                            </div>
+
+                            <div class="flex flex-wrap items-center gap-1.5 text-[11px] font-bold text-slate-800">
+                                <span class="text-slate-500">
+                                    {{ tenant.subscription_info?.plan_name }} ({{ formatCycleLabel(tenant.subscription_info?.billing_cycle) }})
+                                </span>
+                                <span class="text-amber-600">&rarr;</span>
+                                <span class="px-1.5 py-0.5 rounded bg-white text-indigo-700 border border-indigo-200 font-extrabold">
+                                    {{ tenant.pending_plan_request.plan_name }} ({{ formatCycleLabel(tenant.pending_plan_request.billing_cycle) }})
+                                </span>
+                            </div>
+
+                            <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[10px] text-amber-900/90 font-mono">
+                                <span class="uppercase font-bold">{{ tenant.pending_plan_request.payment_method }}</span>
+                                <span class="truncate max-w-[155px]" :title="tenant.pending_plan_request.trx_id">
+                                    TrxID: <strong>{{ tenant.pending_plan_request.trx_id || '—' }}</strong>
+                                </span>
+                                <span v-if="tenant.pending_plan_request.sender_number">
+                                    {{ tenant.pending_plan_request.sender_number }}
+                                </span>
+                            </div>
+
+                            <div class="flex items-center gap-1.5 pt-0.5">
+                                <button
+                                    type="button"
+                                    @click="confirmApprovePlanRequest(tenant, tenant.pending_plan_request)"
+                                    class="flex-1 py-1.5 px-2.5 text-[11px] font-extrabold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl shadow-xs transition cursor-pointer text-center"
+                                >
+                                    Approve &amp; Update Plan
+                                </button>
+                                <button
+                                    type="button"
+                                    @click="openRejectPlanRequest(tenant, tenant.pending_plan_request)"
+                                    class="py-1.5 px-2.5 text-[11px] font-bold text-rose-700 bg-white hover:bg-rose-50 border border-rose-200 rounded-xl transition cursor-pointer"
+                                >
+                                    Reject
+                                </button>
+                            </div>
+
+                            <p v-if="(tenant.pending_payments_count || 0) > 1" class="text-[10px] font-semibold text-amber-800">
+                                +{{ tenant.pending_payments_count - 1 }} more pending payment submission(s)
+                            </p>
                         </div>
 
                         <!-- Owner Details -->
@@ -986,8 +1225,42 @@ function executeDeleteTenant() {
                     <div class="p-3.5 rounded-2xl bg-indigo-50/70 border border-indigo-100 space-y-1">
                         <span class="text-[10px] font-bold text-indigo-700 uppercase">Current Validity Status</span>
                         <div class="flex flex-col sm:flex-row sm:items-baseline justify-between gap-1 font-mono">
-                            <span class="text-sm font-bold text-slate-900">{{ managingTenant?.subscription_info?.plan_name }}</span>
+                            <span class="text-sm font-bold text-slate-900">{{ managingTenant?.subscription_info?.plan_name }} ({{ formatCycleLabel(managingTenant?.subscription_info?.billing_cycle) }})</span>
                             <span class="text-xs font-bold text-indigo-600">Expires: {{ managingTenant?.subscription_info?.formatted_ends_at }}</span>
+                        </div>
+                    </div>
+
+                    <div
+                        v-if="managingTenant?.pending_plan_request"
+                        class="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 space-y-2"
+                    >
+                        <div class="flex items-center justify-between gap-2">
+                            <span class="text-[10px] font-extrabold uppercase tracking-wider text-amber-800">
+                                Pending Payment Request ({{ managingTenant.pending_plan_request.payment_number }})
+                            </span>
+                            <span class="font-mono font-extrabold text-amber-950">
+                                ৳{{ Math.round(managingTenant.pending_plan_request.amount_bdt || 0).toLocaleString() }}
+                            </span>
+                        </div>
+                        <p class="text-[11px] text-amber-900">
+                            Requested: <strong>{{ managingTenant.pending_plan_request.plan_name }} ({{ formatCycleLabel(managingTenant.pending_plan_request.billing_cycle) }})</strong>
+                            • {{ String(managingTenant.pending_plan_request.payment_method || '').toUpperCase() }} • TrxID: <strong class="font-mono">{{ managingTenant.pending_plan_request.trx_id }}</strong>
+                        </p>
+                        <div class="flex items-center gap-2">
+                            <button
+                                type="button"
+                                @click="confirmApprovePlanRequest(managingTenant, managingTenant.pending_plan_request)"
+                                class="px-3 py-1.5 text-[11px] font-extrabold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl transition cursor-pointer"
+                            >
+                                Approve &amp; Apply Request
+                            </button>
+                            <button
+                                type="button"
+                                @click="openRejectPlanRequest(managingTenant, managingTenant.pending_plan_request)"
+                                class="px-3 py-1.5 text-[11px] font-bold text-rose-700 bg-white hover:bg-rose-50 border border-rose-200 rounded-xl transition cursor-pointer"
+                            >
+                                Reject Request
+                            </button>
                         </div>
                     </div>
 
@@ -1150,5 +1423,64 @@ function executeDeleteTenant() {
             @confirm="executeDeleteTenant"
             @close="deletingTenant = null"
         />
+
+        <!-- Approve Pending Plan & Cycle Payment Request Modal -->
+        <ConfirmationModal
+            :show="!!approvingRequest"
+            title="Approve Plan & Cycle Change Request"
+            variant="warning"
+            icon="info"
+            :item-name="approvingRequest ? `${approvingTenantName} • ${approvingRequest.plan_name} (${formatCycleLabel(approvingRequest.billing_cycle)}) • ৳${Math.round(approvingRequest.amount_bdt || 0).toLocaleString()} • TrxID: ${approvingRequest.trx_id}` : ''"
+            :message="`Approve this subscription payment and immediately update ${approvingTenantName}'s workspace to ${approvingRequest?.plan_name || 'the requested plan'} (${formatCycleLabel(approvingRequest?.billing_cycle)})?`"
+            confirm-text="Approve & Update Plan"
+            processing-text="Updating Workspace..."
+            :processing="isApprovingRequest"
+            @confirm="executeApprovePlanRequest"
+            @close="approvingRequest = null"
+        />
+
+        <!-- Reject Pending Plan & Cycle Payment Request Modal -->
+        <Modal :show="isRejectRequestModalOpen" @close="isRejectRequestModalOpen = false" max-width="md">
+            <div class="p-4 sm:p-6 space-y-4 text-xs max-h-[85vh] overflow-y-auto">
+                <div class="flex items-center justify-between pb-2 border-b border-slate-100">
+                    <h3 class="text-base font-bold text-slate-900 truncate">
+                        Reject Request: {{ rejectingRequest?.payment_number }}
+                    </h3>
+                    <button @click="isRejectRequestModalOpen = false" class="text-slate-400 hover:text-slate-600 p-1 text-lg leading-none cursor-pointer">&times;</button>
+                </div>
+                <p class="text-slate-500">
+                    Provide a reason for rejecting <strong>{{ rejectingTenantName }}</strong>'s Plan &amp; Cycle payment request (e.g. invalid TrxID or amount mismatch).
+                </p>
+
+                <form @submit.prevent="submitRejectPlanRequest" class="space-y-4">
+                    <div>
+                        <label class="block font-semibold text-slate-700 mb-1">Reason for Rejection *</label>
+                        <textarea
+                            v-model="rejectRequestForm.rejection_reason"
+                            rows="3"
+                            class="w-full text-xs px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-rose-500 placeholder:text-slate-400 placeholder:text-xs"
+                            required
+                        ></textarea>
+                    </div>
+
+                    <div class="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                        <button
+                            type="button"
+                            @click="isRejectRequestModalOpen = false"
+                            class="w-full sm:w-auto px-4 py-2 font-medium text-slate-600 hover:text-slate-800 text-center rounded-xl transition cursor-pointer"
+                        >
+                            Cancel
+                        </button>
+                        <button
+                            type="submit"
+                            :disabled="rejectRequestForm.processing"
+                            class="w-full sm:w-auto px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl transition-all shadow-sm text-center cursor-pointer disabled:opacity-50"
+                        >
+                            Confirm Rejection
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </Modal>
     </AppLayout>
 </template>

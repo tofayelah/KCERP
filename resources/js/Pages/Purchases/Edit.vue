@@ -14,7 +14,34 @@ const props = defineProps({
     suppliers: Array,
     warehouses: Array,
     products: Array,
+    printToken: {
+        type: String,
+        default: '',
+    },
 });
+
+const printPoUrl = computed(() => {
+    const base = route('purchases.pdf', props.order.id);
+    return props.printToken ? `${base}?pt=${encodeURIComponent(props.printToken)}` : base;
+});
+
+const supplierOptions = computed(() =>
+    (props.suppliers || []).map((s) => ({
+        value: s.id,
+        label: s.name,
+        meta: s.phone || '',
+        searchText: `${s.name} ${s.phone || ''}`,
+    }))
+);
+
+const productOptions = computed(() =>
+    (props.products || []).map((p) => ({
+        value: p.id,
+        label: p.size_style ? `${p.name} / ${p.size_style}` : p.name,
+        meta: p.sku || p.barcode || '',
+        searchText: `${p.name} ${p.size_style || ''} ${p.sku || ''} ${p.barcode || ''}`,
+    }))
+);
 
 const form = useForm({
     supplier_id: props.order.supplier_id || '',
@@ -190,7 +217,7 @@ function submit() {
 
                 <div class="flex items-center gap-2">
                     <a
-                        :href="route('purchases.pdf', order.id)"
+                        :href="printPoUrl"
                         target="_blank"
                         class="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-xl hover:bg-slate-50 transition shadow-xs"
                     >
@@ -214,10 +241,8 @@ function submit() {
                     <label class="block text-xs font-semibold text-slate-700 mb-1">Select Vendor *</label>
                     <SearchableSelect 
                         v-model="form.supplier_id" 
-                        :options="suppliers"
-                        labelKey="name"
-                        sublabelKey="phone"
-                        :error="form.errors.supplier_id"
+                        :options="supplierOptions"
+                        placeholder="Select vendor..."
                     />
                 </div>
             </div>
@@ -330,7 +355,7 @@ function submit() {
                     <table class="w-full min-w-[820px] text-left text-xs table-fixed">
                         <thead>
                             <tr class="border-b border-slate-200 text-slate-400 uppercase text-[10px] font-bold">
-                                <th class="py-2.5 pr-2 w-auto min-w-[240px]">Product *</th>
+                                <th class="py-2.5 pr-2 w-auto min-w-[240px]">Item / Size SL / Style *</th>
                                 <th class="py-2.5 px-1 text-center w-32">Quantity *</th>
                                 <th class="py-2.5 px-1 text-right w-28">Unit Cost *</th>
                                 <th class="py-2.5 px-1 w-28">Batch / Lot #</th>
@@ -344,10 +369,8 @@ function submit() {
                                 <td class="py-2.5 pr-2 align-middle min-w-0">
                                     <SearchableSelect 
                                         v-model="it.product_id" 
-                                        :options="products"
-                                        labelKey="name"
-                                        sublabelKey="sku"
-                                        size="compact"
+                                        :options="productOptions"
+                                        placeholder="Select item..."
                                         @change="() => onProductSelected(it)"
                                     />
                                     <div v-if="it.received_quantity > 0" class="text-[10px] text-emerald-700 font-semibold mt-1">

@@ -71,6 +71,7 @@ function onOrderSelected() {
             sales_order_item_id: item.id,
             product_id: item.product_id,
             product_name: item.product?.name || `Product #${item.product_id}`,
+            size_style: item.product?.size_style || '',
             quantity: item.quantity,
             unit_price: item.unit_price,
             condition: 'sellable',
@@ -425,8 +426,10 @@ class="w-full text-xs px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl f
                                         class="rounded text-rose-600 focus:ring-rose-500 w-4 h-4"
                                     />
                                     <div>
-                                        <div class="font-bold text-slate-900">{{ it.product_name }}</div>
-                                        <div class="text-slate-400">Unit: <CurrencyDisplay :amount="it.unit_price" /></div>
+                                        <div class="font-bold text-slate-900">
+                                            {{ it.product_name }}<span v-if="it.size_style" class="text-slate-500 font-normal"> / {{ it.size_style }}</span>
+                                        </div>
+                                        <div class="text-[10px] text-slate-400">Unit: <CurrencyDisplay :amount="it.unit_price" /></div>
                                     </div>
                                 </div>
 

@@ -1607,7 +1607,7 @@ function exportSingle(scope, format) {
                         <table class="w-full text-left text-xs text-slate-600 min-w-[750px]">
                             <thead class="bg-slate-50 text-slate-500 uppercase tracking-wider font-semibold border-b border-slate-100">
                                 <tr>
-                                    <th class="px-5 py-3.5">Product &amp; SKU</th>
+                                    <th class="px-5 py-3.5">Item / Size SL / Style</th>
                                     <th class="px-5 py-3.5">Category</th>
                                     <th class="px-5 py-3.5 text-center">Current Stock</th>
                                     <th class="px-5 py-3.5 text-center">Reorder Threshold</th>
@@ -1618,10 +1618,12 @@ function exportSingle(scope, format) {
                                 </tr>
                             </thead>
                             <tbody class="divide-y divide-slate-100">
-                                <tr v-for="item in lowStockItems || []" :key="item.product.id" class="hover:bg-slate-50 transition">
+                                <tr v-for="item in lowStockItems || []" :key="item.product?.id || item.id" class="hover:bg-slate-50 transition">
                                     <td class="px-5 py-4">
-                                        <div class="font-bold text-slate-900 text-sm">{{ item.product.name }}</div>
-                                        <div class="text-[10px] font-mono text-indigo-500">SKU: {{ item.product.sku }}</div>
+                                        <div class="font-bold text-slate-900 text-sm">
+                                            {{ item.product?.name || item.name }}<span v-if="item.product?.size_style || item.size_style" class="text-slate-500 font-normal text-xs"> / {{ item.product?.size_style || item.size_style }}</span>
+                                        </div>
+                                        <div class="text-[10px] font-mono text-indigo-500">SKU: {{ item.product?.sku || item.sku }}</div>
                                     </td>
                                     <td class="px-5 py-4 text-slate-500">
                                         {{ item.product.category?.name || '—' }}
@@ -1748,7 +1750,7 @@ function exportSingle(scope, format) {
                                 <tr>
                                     <th class="px-5 py-3.5 whitespace-nowrap">Date</th>
                                     <th class="px-5 py-3.5 text-center whitespace-nowrap">Type</th>
-                                    <th class="px-5 py-3.5 whitespace-nowrap">Product &amp; SKU</th>
+                                    <th class="px-5 py-3.5 whitespace-nowrap">Item / Size SL / Style</th>
                                     <th class="px-5 py-3.5 whitespace-nowrap">Warehouse Hub</th>
                                     <th class="px-5 py-3.5 text-center whitespace-nowrap">Quantity</th>
                                     <th class="px-5 py-3.5 text-right whitespace-nowrap">Unit Cost</th>
@@ -1788,7 +1790,9 @@ function exportSingle(scope, format) {
                                         </span>
                                     </td>
                                     <td class="px-5 py-3.5 whitespace-nowrap">
-                                        <div class="font-bold text-slate-900 text-sm max-w-[180px] lg:max-w-[240px] truncate" :title="m.product?.name || 'Product'">{{ m.product?.name || 'Product' }}</div>
+                                        <div class="font-bold text-slate-900 text-sm max-w-[200px] lg:max-w-[280px] truncate" :title="`${m.product?.name || 'Product'}${m.product?.size_style ? ` / ${m.product.size_style}` : ''}`">
+                                            {{ m.product?.name || 'Product' }}<span v-if="m.product?.size_style" class="text-slate-500 font-normal text-xs"> / {{ m.product.size_style }}</span>
+                                        </div>
                                         <div class="text-[10px] font-mono text-indigo-500">SKU: {{ m.product?.sku || '—' }}</div>
                                     </td>
                                     <td class="px-5 py-3.5 text-slate-600 font-medium whitespace-nowrap">
@@ -1990,7 +1994,7 @@ function exportSingle(scope, format) {
                             <thead class="bg-slate-50/75 border-b border-slate-100 text-slate-500 font-bold uppercase tracking-wider text-[10px]">
                                 <tr>
                                     <th class="px-5 py-3.5 whitespace-nowrap">{{ t('Batch #') }}</th>
-                                    <th class="px-5 py-3.5 whitespace-nowrap">Product &amp; SKU</th>
+                                    <th class="px-5 py-3.5 whitespace-nowrap">Item / Size SL / Style</th>
                                     <th class="px-5 py-3.5 whitespace-nowrap">Warehouse Hub</th>
                                     <th class="px-5 py-3.5 text-center whitespace-nowrap">Quantity</th>
                                     <th class="px-5 py-3.5 text-right whitespace-nowrap">Unit Cost</th>
@@ -2006,7 +2010,9 @@ function exportSingle(scope, format) {
                                         {{ item.batch_number }}
                                     </td>
                                     <td class="px-5 py-3.5 whitespace-nowrap">
-                                        <div class="font-bold text-slate-900 text-sm max-w-[180px] lg:max-w-[240px] truncate" :title="item.product_name">{{ item.product_name }}</div>
+                                        <div class="font-bold text-slate-900 text-sm max-w-[200px] lg:max-w-[280px] truncate" :title="`${item.product_name}${item.size_style ? ` / ${item.size_style}` : ''}`">
+                                            {{ item.product_name }}<span v-if="item.size_style" class="text-slate-500 font-normal text-xs"> / {{ item.size_style }}</span>
+                                        </div>
                                         <div class="text-[10px] font-mono text-indigo-500">SKU: {{ item.sku }}</div>
                                     </td>
                                     <td class="px-5 py-3.5 text-slate-600 font-medium whitespace-nowrap">
@@ -2217,7 +2223,7 @@ function exportSingle(scope, format) {
                         <table class="w-full text-left text-xs min-w-[700px]">
                             <thead class="bg-slate-50/75 border-b border-slate-100 text-slate-500 font-bold uppercase tracking-wider text-[10px]">
                                 <tr>
-                                    <th class="px-5 py-3.5 whitespace-nowrap">Product &amp; SKU</th>
+                                    <th class="px-5 py-3.5 whitespace-nowrap">Item / Size SL / Style</th>
                                     <th class="px-5 py-3.5 whitespace-nowrap">Category</th>
                                     <th class="px-5 py-3.5 text-center whitespace-nowrap">Stock on Hand</th>
                                     <th class="px-5 py-3.5 text-right whitespace-nowrap">Unit Cost</th>
@@ -2230,7 +2236,9 @@ function exportSingle(scope, format) {
                             <tbody class="divide-y divide-slate-100">
                                 <tr v-for="item in agingData?.items || []" :key="item.id" class="hover:bg-slate-50 transition">
                                     <td class="px-5 py-3.5 whitespace-nowrap">
-                                        <div class="font-bold text-slate-900 text-sm max-w-[200px] lg:max-w-[260px] truncate" :title="item.name">{{ item.name }}</div>
+                                        <div class="font-bold text-slate-900 text-sm max-w-[220px] lg:max-w-[300px] truncate" :title="`${item.name}${item.size_style ? ` / ${item.size_style}` : ''}`">
+                                            {{ item.name }}<span v-if="item.size_style" class="text-slate-500 font-normal text-xs"> / {{ item.size_style }}</span>
+                                        </div>
                                         <div class="text-[10px] font-mono text-indigo-500">SKU: {{ item.sku }}</div>
                                     </td>
                                     <td class="px-5 py-3.5 text-slate-600 font-medium whitespace-nowrap">
@@ -2440,7 +2448,7 @@ function exportSingle(scope, format) {
                         <table class="w-full text-left text-xs min-w-[700px]">
                             <thead class="bg-slate-50/75 border-b border-slate-100 text-slate-500 font-bold uppercase tracking-wider text-[10px]">
                                 <tr>
-                                    <th class="px-5 py-3.5 whitespace-nowrap">Product &amp; SKU</th>
+                                    <th class="px-5 py-3.5 whitespace-nowrap">Item / Size SL / Style</th>
                                     <th class="px-5 py-3.5 whitespace-nowrap">Category</th>
                                     <th class="px-5 py-3.5 text-center whitespace-nowrap">{{ t('Units Sold') }}</th>
                                     <th class="px-5 py-3.5 text-right whitespace-nowrap">{{ t('Avg Selling Price') }}</th>
@@ -2454,7 +2462,9 @@ function exportSingle(scope, format) {
                             <tbody class="divide-y divide-slate-100">
                                 <tr v-for="item in profitabilityData?.items || []" :key="item.id" class="hover:bg-slate-50 transition">
                                     <td class="px-5 py-3.5 whitespace-nowrap">
-                                        <div class="font-bold text-slate-900 text-sm max-w-[200px] lg:max-w-[260px] truncate" :title="item.product_name">{{ item.product_name }}</div>
+                                        <div class="font-bold text-slate-900 text-sm max-w-[220px] lg:max-w-[300px] truncate" :title="`${item.product_name || item.name}${item.size_style ? ` / ${item.size_style}` : ''}`">
+                                            {{ item.product_name || item.name }}<span v-if="item.size_style" class="text-slate-500 font-normal text-xs"> / {{ item.size_style }}</span>
+                                        </div>
                                         <div class="text-[10px] font-mono text-indigo-500">SKU: {{ item.sku }}</div>
                                     </td>
                                     <td class="px-5 py-3.5 text-slate-600 font-medium whitespace-nowrap">

@@ -98,6 +98,8 @@ function handleBarcodeScanned(rawCode) {
             if (form.items.length === 1 && !form.items[0].product_id) {
                 form.items[0].product_id = prod.id;
                 form.items[0].unit_price = parseFloat(prod.unit_price) || 0;
+                form.items[0].tax_rate = Number(prod.tax_rate || 0);
+                form.items[0].tax_type = prod.tax_type || 'exclusive';
                 form.items[0].warranty_days = parseInt(prod.warranty_days) || 0;
                 form.items[0].quantity = 1;
             } else {
@@ -105,6 +107,8 @@ function handleBarcodeScanned(rawCode) {
                     product_id: prod.id,
                     quantity: 1,
                     unit_price: parseFloat(prod.unit_price) || 0,
+                    tax_rate: Number(prod.tax_rate || 0),
+                    tax_type: prod.tax_type || 'exclusive',
                     warranty_days: parseInt(prod.warranty_days) || 0,
                 });
             }
@@ -145,6 +149,8 @@ function onProductSelected(index) {
     const product = (props.products || []).find(p => p.id === parseInt(item.product_id));
     if (product) {
         item.unit_price = parseFloat(product.unit_price) || 0;
+        item.tax_rate = Number(product.tax_rate || 0);
+        item.tax_type = product.tax_type || 'exclusive';
         item.warranty_days = parseInt(product.warranty_days) || 0;
     }
 }
@@ -181,6 +187,10 @@ const productSelectOptions = computed(() => {
         const st = getProductStock(p.id, whId);
         return {
             ...p,
+            value: p.id,
+            label: p.size_style ? `${p.name} / ${p.size_style}` : p.name,
+            meta: `${p.sku || 'No SKU'} • Stock: ${st.available}`,
+            searchText: `${p.name} ${p.size_style || ''} ${p.sku || ''} ${p.barcode || ''}`,
             id: p.id,
             name: p.name,
             sku_stock: `${p.sku || 'No SKU'} • Stock: ${st.available} available`,
@@ -194,16 +204,51 @@ const subtotal = computed(() => {
     }, 0);
 });
 
+const productVatBreakdown = computed(() => {
+    const sub = subtotal.value;
+    const disc = parseFloat(form.discount_amount) || 0;
+    const discRatio = sub > 0 ? Math.max(0, sub - disc) / sub : 1;
+    let totalVat = 0;
+    let exclusiveVat = 0;
+    for (const item of form.items) {
+        const prod = (props.products || []).find(p => Number(p.id) === Number(item.product_id));
+        const rate = Math.max(0, Number(item.tax_rate ?? prod?.tax_rate ?? 0));
+        const tType = String(item.tax_type || prod?.tax_type || 'exclusive').toLowerCase();
+        if (rate <= 0 || tType === 'exempt') continue;
+        const lineNet = Math.max(0, (parseFloat(item.quantity) || 0) * (parseFloat(item.unit_price) || 0) * discRatio);
+        if (tType === 'inclusive') {
+            totalVat += (lineNet * rate) / (100 + rate);
+        } else {
+            const v = (lineNet * rate) / 100;
+            totalVat += v;
+            exclusiveVat += v;
+        }
+    }
+    return {
+        totalVat: parseFloat(totalVat.toFixed(2)),
+        exclusiveVat: parseFloat(exclusiveVat.toFixed(2)),
+    };
+});
+
 const taxAmount = computed(() => {
-    const base = Math.max(0, subtotal.value - (parseFloat(form.discount_amount) || 0));
     const rate = parseFloat(form.tax_rate) || 0;
-    return parseFloat(((base * rate) / 100).toFixed(2));
+    if (rate > 0) {
+        const base = Math.max(0, subtotal.value - (parseFloat(form.discount_amount) || 0));
+        return parseFloat(((base * rate) / 100).toFixed(2));
+    }
+    return productVatBreakdown.value.totalVat;
+});
+
+const exclusiveTaxToAdd = computed(() => {
+    const rate = parseFloat(form.tax_rate) || 0;
+    if (rate > 0) return taxAmount.value;
+    return productVatBreakdown.value.exclusiveVat;
 });
 
 const totalAmount = computed(() => {
     const sub = subtotal.value;
     const disc = parseFloat(form.discount_amount) || 0;
-    const tax = taxAmount.value;
+    const tax = exclusiveTaxToAdd.value;
     const ship = parseFloat(form.shipping_cost) || 0;
     return Math.max(0, sub - disc + tax + ship);
 });
@@ -441,7 +486,7 @@ function submit() {
                                 <div class="flex items-start gap-3 justify-between">
                                     <div class="flex-1 min-w-0">
                                         <div class="flex items-center justify-between mb-1">
-                                            <label class="block text-[11px] font-semibold text-slate-500 uppercase">Product / SKU *</label>
+                                            <label class="block text-[11px] font-semibold text-slate-500 uppercase">Item / Size SL / Style *</label>
                                             <div v-if="item.product_id" class="flex items-center gap-1.5 text-[11px]">
                                                 <span class="text-slate-400">Stock:</span>
                                                 <span
@@ -463,9 +508,7 @@ function submit() {
                                         <SearchableSelect
                                             v-model="item.product_id"
                                             :options="productSelectOptions"
-                                            labelKey="name"
-                                            sublabelKey="sku_stock"
-                                            size="compact"
+                                            placeholder="Search item / size / style..."
                                             @change="() => onProductSelected(idx)"
                                         />
                                     </div>
@@ -609,8 +652,18 @@ function submit() {
                                     type="number"
                                     min="0"
                                     step="0.01"
+                                    placeholder="Auto"
                                     class="w-28 text-right text-xs px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg focus:bg-white"
                                 />
+                            </div>
+
+                            <div v-if="taxAmount > 0" class="flex items-center justify-between text-xs text-slate-600">
+                                <span>
+                                    Sales VAT / Tax{{ (parseFloat(form.tax_rate) || 0) === 0 ? ' (Product Auto)' : '' }}:
+                                </span>
+                                <span class="font-mono font-semibold text-slate-900">
+                                    {{ exclusiveTaxToAdd > 0 ? '+' : 'Incl. ' }}<CurrencyDisplay :amount="taxAmount" />
+                                </span>
                             </div>
 
                             <div class="flex items-center justify-between gap-4">

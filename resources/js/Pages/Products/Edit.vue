@@ -13,6 +13,14 @@ const props = defineProps({
     product: Object,
     categories: Array,
     brands: Array,
+    productGroups: {
+        type: Array,
+        default: () => [],
+    },
+    units: {
+        type: Array,
+        default: () => [],
+    },
     warehouses: Array,
 });
 
@@ -22,6 +30,7 @@ const form = useForm({
     barcode: props.product.barcode || '',
     category_id: props.product.category_id || '',
     brand_id: props.product.brand_id || '',
+    product_group_id: props.product.product_group_id || '',
     unit: props.product.unit || 'pcs',
     cost_price: Number(props.product.cost_price),
     selling_price: Number(props.product.selling_price),
@@ -66,8 +75,42 @@ const quickBrandName = ref('');
 const quickBrandLoading = ref(false);
 const quickBrandError = ref('');
 
+const isQuickUnitOpen = ref(false);
+const quickUnitName = ref('');
+const quickUnitShortName = ref('');
+const quickUnitAllowDecimal = ref(false);
+const quickUnitLoading = ref(false);
+const quickUnitError = ref('');
+
+const isQuickGroupOpen = ref(false);
+const quickGroupName = ref('');
+const quickGroupCode = ref('');
+const quickGroupAllowDecimal = ref(false);
+const quickGroupLoading = ref(false);
+const quickGroupError = ref('');
+
 const categoriesList = ref([...props.categories]);
 const brandsList = ref([...props.brands]);
+const productGroupsList = ref([...(props.productGroups || [])]);
+const initialUnits =
+    props.units && props.units.length
+        ? [...props.units]
+        : [
+              { id: 'pcs', name: 'Pieces', short_name: 'pcs', allow_decimal: false },
+              { id: 'ft', name: 'Feet', short_name: 'ft', allow_decimal: true },
+              { id: 'box', name: 'Box', short_name: 'box', allow_decimal: false },
+              { id: 'set', name: 'Set', short_name: 'set', allow_decimal: false },
+              { id: 'kg', name: 'Kilogram', short_name: 'kg', allow_decimal: true },
+              { id: 'm', name: 'Meter', short_name: 'm', allow_decimal: true },
+              { id: 'pkt', name: 'Packet', short_name: 'pkt', allow_decimal: false },
+          ];
+if (
+    props.product?.unit &&
+    !initialUnits.some((u) => String(u.short_name).toLowerCase() === String(props.product.unit).toLowerCase())
+) {
+    initialUnits.push({ id: props.product.unit, name: String(props.product.unit).toUpperCase(), short_name: props.product.unit, allow_decimal: false });
+}
+const unitsList = ref(initialUnits);
 
 // Barcode Scanning & Generation
 const isCameraModalOpen = ref(false);
@@ -126,6 +169,22 @@ function openQuickBrand() {
     isQuickBrandOpen.value = true;
 }
 
+function openQuickUnit() {
+    quickUnitName.value = '';
+    quickUnitShortName.value = '';
+    quickUnitAllowDecimal.value = false;
+    quickUnitError.value = '';
+    isQuickUnitOpen.value = true;
+}
+
+function openQuickGroup() {
+    quickGroupName.value = '';
+    quickGroupCode.value = '';
+    quickGroupAllowDecimal.value = false;
+    quickGroupError.value = '';
+    isQuickGroupOpen.value = true;
+}
+
 async function submitQuickCategory() {
     const name = quickCategoryName.value.trim();
     if (!name || quickCategoryLoading.value) return;
@@ -173,6 +232,68 @@ async function submitQuickBrand() {
         quickBrandError.value = e.response?.data?.message || e.response?.data?.errors?.name?.[0] || 'Failed to create brand.';
     } finally {
         quickBrandLoading.value = false;
+    }
+}
+
+async function submitQuickUnit() {
+    const name = quickUnitName.value.trim();
+    const short_name = (quickUnitShortName.value.trim() || name.replace(/[^A-Za-z0-9]/g, '').slice(0, 6)).toLowerCase();
+    if (!name || !short_name || quickUnitLoading.value) return;
+
+    quickUnitLoading.value = true;
+    quickUnitError.value = '';
+    try {
+        const response = await axios.post(
+            route('products.units.store'),
+            { name, short_name, allow_decimal: quickUnitAllowDecimal.value },
+            { headers: { Accept: 'application/json' } }
+        );
+        const newUnit = response.data?.unit || response.data;
+        if (newUnit && newUnit.short_name) {
+            if (!unitsList.value.some((u) => String(u.short_name).toLowerCase() === String(newUnit.short_name).toLowerCase())) {
+                unitsList.value.push(newUnit);
+            }
+            form.unit = newUnit.short_name;
+        }
+        isQuickUnitOpen.value = false;
+        quickUnitName.value = '';
+        quickUnitShortName.value = '';
+    } catch (e) {
+        console.error(e);
+        quickUnitError.value = e.response?.data?.message || e.response?.data?.errors?.short_name?.[0] || 'Failed to create unit.';
+    } finally {
+        quickUnitLoading.value = false;
+    }
+}
+
+async function submitQuickGroup() {
+    const name = quickGroupName.value.trim().toUpperCase();
+    const code = quickGroupCode.value.trim().toUpperCase();
+    if (!name || quickGroupLoading.value) return;
+
+    quickGroupLoading.value = true;
+    quickGroupError.value = '';
+    try {
+        const response = await axios.post(
+            route('products.product-groups.store'),
+            { name, code, allow_decimal: quickGroupAllowDecimal.value },
+            { headers: { Accept: 'application/json' } }
+        );
+        const newGroup = response.data?.product_group || response.data;
+        if (newGroup && newGroup.id) {
+            if (!productGroupsList.value.some((g) => g.id === newGroup.id)) {
+                productGroupsList.value.push(newGroup);
+            }
+            form.product_group_id = newGroup.id;
+        }
+        isQuickGroupOpen.value = false;
+        quickGroupName.value = '';
+        quickGroupCode.value = '';
+    } catch (e) {
+        console.error(e);
+        quickGroupError.value = e.response?.data?.message || e.response?.data?.errors?.name?.[0] || 'Failed to create product group.';
+    } finally {
+        quickGroupLoading.value = false;
     }
 }
 
@@ -335,8 +456,8 @@ function submit() {
                     </div>
                 </div>
 
-                <!-- Category, Brand, Unit -->
-                <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
+                <!-- Category, Brand, Product Group, Unit -->
+                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 pt-2">
                     <!-- Category -->
                     <div>
                         <div class="flex items-center justify-between mb-1">
@@ -379,18 +500,47 @@ function submit() {
                         </select>
                     </div>
 
+                    <!-- Product Group -->
                     <div>
-                        <label class="block text-xs font-semibold text-slate-700 mb-1">Unit of Measure *</label>
+                        <div class="flex items-center justify-between mb-1">
+                            <label class="text-xs font-semibold text-slate-700">Product Group</label>
+                            <button
+                                type="button"
+                                @click="openQuickGroup"
+                                class="text-[10px] font-bold text-indigo-600 hover:text-indigo-800"
+                            >
+                                + Quick Add
+                            </button>
+                        </div>
+                        <select
+                            v-model="form.product_group_id"
+                            class="w-full px-3 py-2 rounded-xl text-xs border border-slate-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
+                        >
+                            <option value="">No Group</option>
+                            <option v-for="g in productGroupsList" :key="g.id" :value="g.id">
+                                {{ g.name }}{{ g.code ? ` (${g.code})` : '' }}
+                            </option>
+                        </select>
+                    </div>
+
+                    <div>
+                        <div class="flex items-center justify-between mb-1">
+                            <label class="text-xs font-semibold text-slate-700">Unit of Measure *</label>
+                            <button
+                                type="button"
+                                @click="openQuickUnit"
+                                class="text-[10px] font-bold text-indigo-600 hover:text-indigo-800"
+                            >
+                                + Quick Add
+                            </button>
+                        </div>
                         <select 
                             v-model="form.unit" 
-                            class="w-full px-3 py-2 rounded-xl text-xs border border-slate-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 uppercase"
+                            class="w-full px-3 py-2 rounded-xl text-xs border border-slate-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
                         >
-                            <option value="pcs">Pieces (PCS)</option>
-                            <option value="box">Box (BOX)</option>
-                            <option value="set">Set (SET)</option>
-                            <option value="kg">Kilogram (KG)</option>
-                            <option value="m">Meter (M)</option>
-                            <option value="pkt">Packet (PKT)</option>
+                            <option v-for="u in unitsList" :key="u.id || u.short_name" :value="u.short_name">
+                                {{ u.name }} ({{ String(u.short_name || '').toUpperCase() }})
+                            </option>
                         </select>
                     </div>
                 </div>
@@ -632,6 +782,136 @@ class="w-full px-3 py-2 rounded-xl text-xs border border-slate-200 focus:border-
                                 <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
                             </svg>
                             <span>{{ quickBrandLoading ? 'Saving...' : 'Add & Select' }}</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </Modal>
+
+        <!-- Quick Add Unit Modal -->
+        <Modal :show="isQuickUnitOpen" @close="isQuickUnitOpen = false" maxWidth="sm">
+            <div class="p-5">
+                <div class="flex items-center justify-between mb-3">
+                    <h3 class="font-bold text-slate-900 text-sm">Quick Add Product Unit</h3>
+                    <button type="button" @click="isQuickUnitOpen = false" class="text-slate-400 hover:text-slate-600">
+                        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                    </button>
+                </div>
+                <div class="space-y-3">
+                    <div>
+                        <label class="block text-[11px] font-semibold text-slate-600 mb-1">Unit Name *</label>
+                        <input
+                            type="text"
+                            v-model="quickUnitName"
+                            placeholder="e.g. Pieces, Fit, Kilogram"
+                            class="w-full px-3 py-2 rounded-xl text-xs border border-slate-200 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 placeholder:text-slate-400"
+                            :disabled="quickUnitLoading"
+                            autofocus
+                        />
+                    </div>
+                    <div>
+                        <label class="block text-[11px] font-semibold text-slate-600 mb-1">Short Code *</label>
+                        <input
+                            type="text"
+                            v-model="quickUnitShortName"
+                            @keydown.enter.prevent="submitQuickUnit"
+                            placeholder="e.g. Pcs, Fit, Kg"
+                            class="w-full px-3 py-2 rounded-xl text-xs font-mono uppercase border border-slate-200 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 placeholder:text-slate-400"
+                            :disabled="quickUnitLoading"
+                        />
+                    </div>
+                    <label class="inline-flex items-center gap-2 cursor-pointer">
+                        <input
+                            type="checkbox"
+                            v-model="quickUnitAllowDecimal"
+                            class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                        />
+                        <span class="text-[11px] font-semibold text-slate-700">Allow decimal quantity (e.g. 1.5 fit)</span>
+                    </label>
+                    <p v-if="quickUnitError" class="text-[11px] text-rose-600 font-medium">{{ quickUnitError }}</p>
+                    <div class="flex justify-end gap-2 pt-2">
+                        <button
+                            type="button"
+                            @click="isQuickUnitOpen = false"
+                            :disabled="quickUnitLoading"
+                            class="px-3 py-1.5 text-xs text-slate-600 hover:text-slate-800 font-semibold"
+                        >
+                            Cancel
+                        </button>
+                        <button
+                            type="button"
+                            @click="submitQuickUnit"
+                            :disabled="quickUnitLoading || !quickUnitName.trim()"
+                            class="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold transition-colors inline-flex items-center gap-1.5 shadow-sm"
+                        >
+                            <span>{{ quickUnitLoading ? 'Saving...' : 'Add & Select' }}</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </Modal>
+
+        <!-- Quick Add Product Group Modal -->
+        <Modal :show="isQuickGroupOpen" @close="isQuickGroupOpen = false" maxWidth="sm">
+            <div class="p-5">
+                <div class="flex items-center justify-between mb-3">
+                    <h3 class="font-bold text-slate-900 text-sm">Quick Add Product Group</h3>
+                    <button type="button" @click="isQuickGroupOpen = false" class="text-slate-400 hover:text-slate-600">
+                        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                    </button>
+                </div>
+                <div class="space-y-3">
+                    <div>
+                        <label class="block text-[11px] font-semibold text-slate-600 mb-1">Product Group Name *</label>
+                        <input
+                            type="text"
+                            v-model="quickGroupName"
+                            placeholder="e.g. BABY FOOD, GIFT ITEM"
+                            class="w-full px-3 py-2 rounded-xl text-xs uppercase border border-slate-200 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 placeholder:text-slate-400"
+                            :disabled="quickGroupLoading"
+                            autofocus
+                        />
+                    </div>
+                    <div>
+                        <label class="block text-[11px] font-semibold text-slate-600 mb-1">Group Code (Optional)</label>
+                        <input
+                            type="text"
+                            v-model="quickGroupCode"
+                            @keydown.enter.prevent="submitQuickGroup"
+                            placeholder="Auto (e.g. BF, GI)"
+                            class="w-full px-3 py-2 rounded-xl text-xs font-mono uppercase border border-slate-200 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 placeholder:text-slate-400"
+                            :disabled="quickGroupLoading"
+                        />
+                    </div>
+                    <label class="inline-flex items-center gap-2 cursor-pointer">
+                        <input
+                            type="checkbox"
+                            v-model="quickGroupAllowDecimal"
+                            class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                        />
+                        <span class="text-[11px] font-semibold text-slate-700">Allow decimal quantity</span>
+                    </label>
+                    <p v-if="quickGroupError" class="text-[11px] text-rose-600 font-medium">{{ quickGroupError }}</p>
+                    <div class="flex justify-end gap-2 pt-2">
+                        <button
+                            type="button"
+                            @click="isQuickGroupOpen = false"
+                            :disabled="quickGroupLoading"
+                            class="px-3 py-1.5 text-xs text-slate-600 hover:text-slate-800 font-semibold"
+                        >
+                            Cancel
+                        </button>
+                        <button
+                            type="button"
+                            @click="submitQuickGroup"
+                            :disabled="quickGroupLoading || !quickGroupName.trim()"
+                            class="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold transition-colors inline-flex items-center gap-1.5 shadow-sm"
+                        >
+                            <span>{{ quickGroupLoading ? 'Saving...' : 'Add & Select' }}</span>
                         </button>
                     </div>
                 </div>
