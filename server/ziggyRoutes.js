@@ -28,6 +28,7 @@ export const ziggyRoutes = {
 
     // Inventory
     'inventory.index': { uri: 'inventory', methods: ['GET', 'HEAD'] },
+    'inventory.transfers': { uri: 'inventory/transfers', methods: ['GET', 'HEAD'] },
     'inventory.adjust': { uri: 'inventory/adjust', methods: ['POST'] },
     'inventory.transfer': { uri: 'inventory/transfer', methods: ['POST'] },
 

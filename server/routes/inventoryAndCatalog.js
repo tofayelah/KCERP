@@ -1,5 +1,6 @@
 import express from 'express';
 import crypto from 'crypto';
+import { isPurchaseCommitted } from '../utils/modernVoucherRenderer.js';
 
 const BARCODE_PRINT_SECRET = process.env.PRINT_TOKEN_SECRET || crypto.randomBytes(32).toString('hex');
 
@@ -315,6 +316,57 @@ export function createInventoryAndCatalogRouter(store, inertia) {
 
         const movements = [...teamStockMovements].reverse().map(store.hydrateStockMovement);
 
+        const isApprovedPvVoucher = (po) => {
+            if (!isPurchaseCommitted(po)) return false;
+            const code = String(po.voucher_no || po.order_number || '').trim().toUpperCase();
+            return code.startsWith('PV-');
+        };
+
+        const buildPurchaseVouchers = (tId, whList) =>
+            store
+                .forTeam(store.purchaseOrders, tId)
+                .filter(isApprovedPvVoucher)
+                .slice()
+                .sort((a, b) => Number(b.id || 0) - Number(a.id || 0))
+                .map((po) => {
+                    const supplier = store.getSupplier(po.supplier_id, tId);
+                    const warehouse = store.getWarehouse(po.warehouse_id, tId);
+                    const items = (po.items || [])
+                        .map((it) => {
+                            const rawProd = store.getProduct(it.product_id, tId);
+                            if (!rawProd) return null;
+                            const prod = store.hydrateProduct(rawProd);
+                            const qty = Number(it.received_quantity || it.quantity || 0);
+                            return {
+                                product_id: prod.id,
+                                name: prod.name,
+                                size_style: prod.size_style || '',
+                                sku: prod.sku || '',
+                                barcode: prod.barcode || '',
+                                alternate_barcode: prod.alternate_barcode || '',
+                                purchased_qty: qty,
+                                unit_cost: Number(it.unit_cost ?? prod.cost_price ?? 0),
+                            };
+                        })
+                        .filter(Boolean);
+                    const totalQty = items.reduce((s, it) => s + Number(it.purchased_qty || 0), 0);
+                    return {
+                        id: po.id,
+                        voucher_no: po.voucher_no || po.order_number,
+                        order_number: po.order_number || po.voucher_no,
+                        supplier_invoice_no: po.supplier_invoice_no || '',
+                        order_date: po.invoice_date || po.order_date || po.created_at || '',
+                        supplier_name: supplier?.name || 'Supplier',
+                        warehouse_id: po.warehouse_id || whList[0]?.id || null,
+                        warehouse_name: warehouse?.name || 'Main Warehouse',
+                        total_qty: totalQty,
+                        items,
+                    };
+                })
+                .filter((v) => v.items.length > 0);
+
+        const purchaseVouchers = buildPurchaseVouchers(teamId, teamWarehouses);
+
         return renderInertia(req, res, 'Inventory/Index', {
             metrics: {
                 total_units: teamStockLevels.reduce((s, sl) => s + Number(sl.quantity || 0), 0),
@@ -330,11 +382,125 @@ export function createInventoryAndCatalogRouter(store, inertia) {
             warehouses: teamWarehouses,
             categories: teamCategories,
             productsList: teamProducts.map(store.hydrateProduct),
+            purchaseVouchers,
             filters: {
                 tab: req.query.tab || 'stock',
                 search: req.query.search || '',
                 warehouse_id: req.query.warehouse_id || '',
                 category_id: req.query.category_id || '',
+            },
+        });
+    });
+
+    router.get('/inventory/transfers', (req, res) => {
+        const teamId = getTeamId(req);
+        if (!teamId) return res.redirect('/admin');
+        const search = String(req.query.search || '').trim().toLowerCase();
+        const whId = req.query.warehouse_id ? Number(req.query.warehouse_id) : null;
+
+        const teamWarehouses = store.forTeam(store.warehouses, teamId);
+        const teamProducts = store.forTeam(store.products, teamId);
+        const teamStockMovements = store.forTeam(store.stockMovements, teamId);
+
+        const purchaseVouchers = store
+            .forTeam(store.purchaseOrders, teamId)
+            .filter((po) => {
+                if (!isPurchaseCommitted(po)) return false;
+                const code = String(po.voucher_no || po.order_number || '').trim().toUpperCase();
+                return code.startsWith('PV-');
+            })
+            .slice()
+            .sort((a, b) => Number(b.id || 0) - Number(a.id || 0))
+            .map((po) => {
+                const supplier = store.getSupplier(po.supplier_id, teamId);
+                const warehouse = store.getWarehouse(po.warehouse_id, teamId);
+                const items = (po.items || [])
+                    .map((it) => {
+                        const rawProd = store.getProduct(it.product_id, teamId);
+                        if (!rawProd) return null;
+                        const prod = store.hydrateProduct(rawProd);
+                        const qty = Number(it.received_quantity || it.quantity || 0);
+                        return {
+                            product_id: prod.id,
+                            name: prod.name,
+                            size_style: prod.size_style || '',
+                            sku: prod.sku || '',
+                            barcode: prod.barcode || '',
+                            alternate_barcode: prod.alternate_barcode || '',
+                            purchased_qty: qty,
+                            unit_cost: Number(it.unit_cost ?? prod.cost_price ?? 0),
+                        };
+                    })
+                    .filter(Boolean);
+                const totalQty = items.reduce((s, it) => s + Number(it.purchased_qty || 0), 0);
+                return {
+                    id: po.id,
+                    voucher_no: po.voucher_no || po.order_number,
+                    order_number: po.order_number || po.voucher_no,
+                    supplier_invoice_no: po.supplier_invoice_no || '',
+                    order_date: po.invoice_date || po.order_date || po.created_at || '',
+                    supplier_name: supplier?.name || 'Supplier',
+                    warehouse_id: po.warehouse_id || teamWarehouses[0]?.id || null,
+                    warehouse_name: warehouse?.name || 'Main Warehouse',
+                    total_qty: totalQty,
+                    items,
+                };
+            })
+            .filter((v) => v.items.length > 0);
+
+        const allTransferMovements = [...teamStockMovements]
+            .filter(
+                (m) =>
+                    m.reference_type === 'transfer' ||
+                    m.type === 'transfer' ||
+                    m.type === 'transfer_in' ||
+                    m.type === 'transfer_out'
+            )
+            .reverse()
+            .map(store.hydrateStockMovement);
+
+        const filteredTransfers = allTransferMovements.filter((m) => {
+            if (whId && Number(m.warehouse_id) !== whId) return false;
+            if (search) {
+                const haystack = [
+                    m.product?.name,
+                    m.product?.size_style,
+                    m.product?.sku,
+                    m.product?.barcode,
+                    m.warehouse?.name,
+                    m.reason,
+                    m.type,
+                ]
+                    .filter(Boolean)
+                    .join(' ')
+                    .toLowerCase();
+                if (!haystack.includes(search)) return false;
+            }
+            return true;
+        });
+
+        const totalUnitsTransferred = allTransferMovements
+            .filter((m) => m.type === 'transfer_in' || (m.type === 'in' && m.reference_type === 'transfer'))
+            .reduce((sum, m) => sum + Math.abs(Number(m.quantity || 0)), 0);
+
+        const totalTransferEvents = allTransferMovements.filter(
+            (m) => m.type === 'transfer_in' || (m.type === 'in' && m.reference_type === 'transfer')
+        ).length;
+
+        return renderInertia(req, res, 'Inventory/Transfers', {
+            warehouses: teamWarehouses,
+            productsList: teamProducts.map(store.hydrateProduct),
+            purchaseVouchers,
+            transferHistory: store.paginate(filteredTransfers, req.query.page, 15, '/inventory/transfers', req.query),
+            metrics: {
+                total_transfers: totalTransferEvents,
+                total_units_transferred: totalUnitsTransferred,
+                warehouses_count: teamWarehouses.length,
+                vouchers_ready: purchaseVouchers.length,
+            },
+            filters: {
+                search: req.query.search || '',
+                warehouse_id: req.query.warehouse_id || '',
             },
         });
     });
@@ -350,6 +516,7 @@ export function createInventoryAndCatalogRouter(store, inertia) {
                 userId: req.currentUser?.id || 2,
                 teamId,
             });
+            store.persist();
             return inertiaRedirect(req, res, '/inventory', { success: 'Stock level adjusted.' });
         } catch (err) {
             return inertiaRedirect(req, res, '/inventory', { error: err.message });
@@ -358,7 +525,23 @@ export function createInventoryAndCatalogRouter(store, inertia) {
 
     router.post('/inventory/transfer', (req, res) => {
         const teamId = getTeamId(req);
+        const redirectTarget = req.body.redirect_to === '/inventory/transfers' ? '/inventory/transfers' : '/inventory';
         try {
+            if (Array.isArray(req.body.transfers) && req.body.transfers.length > 0) {
+                const summary = store.transferStockBatch({
+                    fromWarehouseId: req.body.from_warehouse_id,
+                    transfers: req.body.transfers,
+                    reason: req.body.reason,
+                    voucherNo: req.body.voucher_no,
+                    userId: req.currentUser?.id || 2,
+                    teamId,
+                });
+                const refSuffix = req.body.voucher_no ? ` (Ref: ${String(req.body.voucher_no).trim()})` : '';
+                return inertiaRedirect(req, res, redirectTarget, {
+                    success: `Transferred ${summary.total_units} unit(s) across ${summary.destinations_count} shop(s)/warehouse(s)${refSuffix}.`,
+                });
+            }
+
             store.transferStock({
                 productId: req.body.product_id,
                 fromWarehouseId: req.body.from_warehouse_id,
@@ -368,9 +551,9 @@ export function createInventoryAndCatalogRouter(store, inertia) {
                 userId: req.currentUser?.id || 2,
                 teamId,
             });
-            return inertiaRedirect(req, res, '/inventory', { success: 'Stock transferred between warehouses.' });
+            return inertiaRedirect(req, res, redirectTarget, { success: 'Stock transferred between warehouses.' });
         } catch (err) {
-            return inertiaRedirect(req, res, '/inventory', { error: err.message });
+            return inertiaRedirect(req, res, redirectTarget, { error: err.message });
         }
     });
 

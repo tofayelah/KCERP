@@ -1411,7 +1411,16 @@ export function createStore() {
         });
     }
 
-    function transferStock({ productId, fromWarehouseId, toWarehouseId, quantity, reason, userId = 2, teamId = null }) {
+    function transferStock({
+        productId,
+        fromWarehouseId,
+        toWarehouseId,
+        quantity,
+        reason,
+        userId = 2,
+        teamId = null,
+        skipPersist = false,
+    }) {
         const p = getProduct(productId, teamId);
         const fromW = getWarehouse(fromWarehouseId, teamId);
         const toW = getWarehouse(toWarehouseId, teamId);
@@ -1419,35 +1428,75 @@ export function createStore() {
         if (!resolvedTeamId || !p || !fromW || !toW) {
             throw new Error('Product or warehouse not found in your workspace.');
         }
-
-        const qty = Math.max(1, Number(quantity));
-        const fromLevel = stockLevels.find(
-            (sl) => Number(sl.team_id) === resolvedTeamId && sl.product_id === Number(productId) && sl.warehouse_id === Number(fromWarehouseId)
-        );
-        if (!fromLevel || fromLevel.quantity < qty) {
-            throw new Error('Insufficient stock in source warehouse.');
+        if (Number(fromWarehouseId) === Number(toWarehouseId)) {
+            throw new Error('Source and destination warehouse cannot be the same.');
         }
-        fromLevel.quantity -= qty;
+
+        const qty = Number(quantity);
+        if (!Number.isFinite(qty) || qty <= 0) {
+            throw new Error('Transfer quantity must be greater than zero.');
+        }
+
+        const fromLevels = stockLevels.filter(
+            (sl) =>
+                Number(sl.team_id) === resolvedTeamId &&
+                Number(sl.product_id) === Number(productId) &&
+                Number(sl.warehouse_id) === Number(fromWarehouseId)
+        );
+        const totalAvailable = fromLevels.reduce((sum, sl) => sum + Number(sl.quantity || 0), 0);
+        if (totalAvailable + 1e-9 < qty) {
+            const label = p.size_style ? `${p.name} / ${p.size_style}` : p.name;
+            throw new Error(
+                `Insufficient stock for "${label}" in ${fromW.name} (Available: ${totalAvailable}, Requested: ${qty}).`
+            );
+        }
+
+        let remainingToDeduct = qty;
+        let firstVariantId = null;
+        let firstBatch = 'BATCH-TRF';
+        for (const lvl of fromLevels) {
+            if (remainingToDeduct <= 0) break;
+            const currentQty = Number(lvl.quantity || 0);
+            if (currentQty <= 0) continue;
+            if (firstVariantId === null && lvl.product_variant_id) firstVariantId = lvl.product_variant_id;
+            if (lvl.batch_number) firstBatch = lvl.batch_number;
+            const take = Math.min(currentQty, remainingToDeduct);
+            lvl.quantity = Number((currentQty - take).toFixed(4));
+            remainingToDeduct = Number((remainingToDeduct - take).toFixed(4));
+        }
+
+        const remainingSourceAfter = fromLevels.reduce((sum, sl) => sum + Number(sl.quantity || 0), 0);
 
         let toLevel = stockLevels.find(
-            (sl) => Number(sl.team_id) === resolvedTeamId && sl.product_id === Number(productId) && sl.warehouse_id === Number(toWarehouseId)
+            (sl) =>
+                Number(sl.team_id) === resolvedTeamId &&
+                Number(sl.product_id) === Number(productId) &&
+                Number(sl.warehouse_id) === Number(toWarehouseId)
         );
         if (toLevel) {
-            toLevel.quantity += qty;
+            toLevel.quantity = Number((Number(toLevel.quantity || 0) + qty).toFixed(4));
         } else {
             toLevel = {
                 id: genId(),
                 team_id: resolvedTeamId,
                 warehouse_id: Number(toWarehouseId),
                 product_id: Number(productId),
-                product_variant_id: fromLevel.product_variant_id || null,
+                product_variant_id: firstVariantId,
                 quantity: qty,
                 reserved_quantity: 0,
-                batch_number: fromLevel.batch_number || 'BATCH-TRF',
+                batch_number: firstBatch,
                 expiry_date: null,
             };
             stockLevels.push(toLevel);
         }
+
+        const refId = genId();
+        const outReason = reason
+            ? `${reason} (→ ${toW?.name || 'Target Hub'})`
+            : `Transfer to ${toW?.name || 'Target Hub'}`;
+        const inReason = reason
+            ? `${reason} (← ${fromW?.name || 'Source Hub'})`
+            : `Transfer from ${fromW?.name || 'Source Hub'}`;
 
         stockMovements.push(
             {
@@ -1455,15 +1504,15 @@ export function createStore() {
                 team_id: resolvedTeamId,
                 warehouse_id: Number(fromWarehouseId),
                 product_id: Number(productId),
-                product_variant_id: fromLevel.product_variant_id || null,
-                type: 'out',
-                quantity: qty,
+                product_variant_id: firstVariantId,
+                type: 'transfer_out',
+                quantity: -qty,
                 quantity_change: -qty,
-                quantity_after: fromLevel.quantity,
+                quantity_after: remainingSourceAfter,
                 unit_cost: Number(p?.cost_price || 0),
-                reason: reason || `Transfer to ${toW?.name || 'Target Hub'}`,
+                reason: outReason,
                 reference_type: 'transfer',
-                reference_id: genId(),
+                reference_id: refId,
                 created_by: userId,
                 created_at: nowIso(),
             },
@@ -1473,18 +1522,105 @@ export function createStore() {
                 warehouse_id: Number(toWarehouseId),
                 product_id: Number(productId),
                 product_variant_id: toLevel.product_variant_id || null,
-                type: 'in',
+                type: 'transfer_in',
                 quantity: qty,
                 quantity_change: qty,
                 quantity_after: toLevel.quantity,
                 unit_cost: Number(p?.cost_price || 0),
-                reason: reason || `Transfer from ${fromW?.name || 'Source Hub'}`,
+                reason: inReason,
                 reference_type: 'transfer',
-                reference_id: genId(),
+                reference_id: refId,
                 created_by: userId,
                 created_at: nowIso(),
             }
         );
+
+        if (!skipPersist) {
+            persist();
+        }
+    }
+
+    function transferStockBatch({ fromWarehouseId, transfers, reason = '', voucherNo = '', userId = 2, teamId = null }) {
+        const fromW = getWarehouse(fromWarehouseId, teamId);
+        const resolvedTeamId = Number(teamId ?? fromW?.team_id ?? 0);
+        if (!resolvedTeamId || !fromW) {
+            throw new Error('Source warehouse not found in your workspace.');
+        }
+
+        const normalizedLines = (Array.isArray(transfers) ? transfers : [])
+            .map((line) => ({
+                productId: Number(line.product_id),
+                toWarehouseId: Number(line.to_warehouse_id),
+                quantity: Number(line.quantity),
+            }))
+            .filter((line) => line.productId > 0 && line.toWarehouseId > 0 && Number.isFinite(line.quantity) && line.quantity > 0);
+
+        if (normalizedLines.length === 0) {
+            throw new Error('Please add at least one valid product and destination quantity greater than 0.');
+        }
+
+        // Phase 1: Validate every line & aggregate per-product demand before mutating state
+        const demandByProduct = new Map();
+        const destinationIds = new Set();
+
+        for (const line of normalizedLines) {
+            if (line.toWarehouseId === Number(fromWarehouseId)) {
+                throw new Error('Destination shop/warehouse cannot be the same as the source warehouse.');
+            }
+            const toW = getWarehouse(line.toWarehouseId, resolvedTeamId);
+            if (!toW) {
+                throw new Error('One of the selected destination shops/warehouses was not found.');
+            }
+            const prod = getProduct(line.productId, resolvedTeamId);
+            if (!prod) {
+                throw new Error('One of the selected products was not found in your catalog.');
+            }
+            destinationIds.add(line.toWarehouseId);
+            demandByProduct.set(line.productId, Number(((demandByProduct.get(line.productId) || 0) + line.quantity).toFixed(4)));
+        }
+
+        for (const [productId, totalReq] of demandByProduct.entries()) {
+            const available = getProductStock(productId, Number(fromWarehouseId), resolvedTeamId);
+            if (available + 1e-9 < totalReq) {
+                const prod = getProduct(productId, resolvedTeamId);
+                const label = prod?.size_style ? `${prod.name} / ${prod.size_style}` : prod?.name || `Product #${productId}`;
+                throw new Error(
+                    `Insufficient stock for "${label}" in ${fromW.name} (Available: ${available}, Total requested across shops: ${totalReq}).`
+                );
+            }
+        }
+
+        // Phase 2: Execute all transfers atomically
+        const cleanVoucher = String(voucherNo || '').trim();
+        const cleanReason = String(reason || '').trim();
+        const finalReason = cleanVoucher
+            ? cleanReason
+                ? `${cleanReason} [Ref: ${cleanVoucher}]`
+                : `Stock split transfer from ${cleanVoucher}`
+            : cleanReason || '';
+
+        let totalUnits = 0;
+        for (const line of normalizedLines) {
+            transferStock({
+                productId: line.productId,
+                fromWarehouseId: Number(fromWarehouseId),
+                toWarehouseId: line.toWarehouseId,
+                quantity: line.quantity,
+                reason: finalReason,
+                userId,
+                teamId: resolvedTeamId,
+                skipPersist: true,
+            });
+            totalUnits = Number((totalUnits + line.quantity).toFixed(4));
+        }
+
+        persist();
+        return {
+            lines_count: normalizedLines.length,
+            products_count: demandByProduct.size,
+            destinations_count: destinationIds.size,
+            total_units: totalUnits,
+        };
     }
 
     function deductWarehouseStock(productId, warehouseId, qty, reason, refType, refId, userId = 2, teamId = null) {
@@ -2004,6 +2140,7 @@ export function createStore() {
         getDashboardData,
         adjustStock,
         transferStock,
+        transferStockBatch,
         deductWarehouseStock,
         addWarehouseStock,
         initializeChartOfAccountsForTeam,
