@@ -995,6 +995,28 @@ onMounted(() => {
 
                         <component
                             :is="isModuleEnabled('inventory') ? Link : 'button'"
+                            :href="isModuleEnabled('inventory') ? route('inventory.transfers.pending-approvals') : undefined"
+                            :type="isModuleEnabled('inventory') ? undefined : 'button'"
+                            @click="!isModuleEnabled('inventory') && openUpgradePrompt('inventory', t('Stock Transfer Pending Approval'))"
+                            :title="!isSidebarExpanded ? (isModuleEnabled('inventory') ? t('Stock Transfer Pending Approval') : `${t('Stock Transfer Pending Approval')} (Locked)`) : ''"
+                            class="flex items-center rounded-xl text-xs font-semibold transition-all group overflow-hidden whitespace-nowrap"
+                            :class="moduleItemClasses('inventory', route().current('inventory.transfers.pending-approvals'))"
+                        >
+                            <svg class="w-4 h-4 shrink-0" :class="navIconClass(route().current('inventory.transfers.pending-approvals'), 'text-amber-400', 'inventory')" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
+                            </svg>
+                            <span v-show="isSidebarExpanded" class="truncate flex-1 text-left">{{ t('Stock Transfer Pending Approval') }}</span>
+                            <span
+                                v-if="isModuleEnabled('inventory') && isSidebarExpanded && ($page.props.pending_transfer_approvals || 0) > 0"
+                                class="ml-auto px-1.5 py-0.5 rounded-full text-[10px] font-black bg-amber-500 text-slate-950 shrink-0"
+                            >
+                                {{ $page.props.pending_transfer_approvals }}
+                            </span>
+                            <svg v-if="!isModuleEnabled('inventory') && isSidebarExpanded" class="w-3.5 h-3.5 text-amber-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" /></svg>
+                        </component>
+
+                        <component
+                            :is="isModuleEnabled('inventory') ? Link : 'button'"
                             :href="isModuleEnabled('inventory') ? route('warehouses.index') : undefined"
                             :type="isModuleEnabled('inventory') ? undefined : 'button'"
                             @click="!isModuleEnabled('inventory') && openUpgradePrompt('inventory', t('Branches & Outlets'))"

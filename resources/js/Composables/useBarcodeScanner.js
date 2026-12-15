@@ -28,6 +28,11 @@ export function useBarcodeScanner(options = {}) {
 
     function handleKeydown(e) {
         if (!unref(enabled)) return;
+        if (e.target && typeof e.target.closest === 'function' && e.target.closest('[data-ignore-barcode-scanner]')) {
+            buffer.value = '';
+            isScanning.value = false;
+            return;
+        }
 
         // Ignore modifier key presses
         if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Tab'].includes(e.key)) {

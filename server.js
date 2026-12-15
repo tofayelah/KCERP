@@ -124,7 +124,9 @@ async function startServer() {
             req.path === '/settings/company/preview-invoice-bg' ||
             req.path === '/settings/company/preview-report-bg' ||
             req.path === '/barcodes/print' ||
-            /^\/purchases\/[^/]+\/(pdf|voucher)$/.test(req.path);
+            /^\/purchases\/[^/]+\/(pdf|voucher)$/.test(req.path) ||
+            /^\/inventory\/transfers\/invoices\/[^/]+$/.test(req.path) ||
+            req.path === '/inventory/transfers/reports/print';
         const isTokenPrintRequest = isTokenPrintPath && Boolean(req.query?.pt || req.body?.pt);
         const defaultUserId = resolveDefaultUserId();
         let sid = req.cookies?.inomanage_sid;
@@ -215,7 +217,9 @@ async function startServer() {
             req.path === '/settings/company/preview-invoice-bg' ||
             req.path === '/settings/company/preview-report-bg' ||
             req.path === '/barcodes/print' ||
-            /^\/purchases\/[^/]+\/(pdf|voucher)$/.test(req.path);
+            /^\/purchases\/[^/]+\/(pdf|voucher)$/.test(req.path) ||
+            /^\/inventory\/transfers\/invoices\/[^/]+$/.test(req.path) ||
+            req.path === '/inventory/transfers/reports/print';
         const isTokenPrintRequest = isTokenPrintPath && Boolean(req.query?.pt || req.body?.pt);
         if (req.currentUser || publicPaths.has(req.path) || isTokenPrintRequest) {
             return next();

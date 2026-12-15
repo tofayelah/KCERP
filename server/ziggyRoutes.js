@@ -29,6 +29,11 @@ export const ziggyRoutes = {
     // Inventory
     'inventory.index': { uri: 'inventory', methods: ['GET', 'HEAD'] },
     'inventory.transfers': { uri: 'inventory/transfers', methods: ['GET', 'HEAD'] },
+    'inventory.transfers.pending-approvals': { uri: 'inventory/transfers/pending-approvals', methods: ['GET', 'HEAD'] },
+    'inventory.transfers.invoice': { uri: 'inventory/transfers/invoices/{invoice}', methods: ['GET', 'HEAD'], parameters: ['invoice'] },
+    'inventory.transfers.approve': { uri: 'inventory/transfers/invoices/{invoice}/approve', methods: ['POST'], parameters: ['invoice'] },
+    'inventory.transfers.reject': { uri: 'inventory/transfers/invoices/{invoice}/reject', methods: ['POST'], parameters: ['invoice'] },
+    'inventory.transfers.report-print': { uri: 'inventory/transfers/reports/print', methods: ['GET', 'HEAD'] },
     'inventory.adjust': { uri: 'inventory/adjust', methods: ['POST'] },
     'inventory.transfer': { uri: 'inventory/transfer', methods: ['POST'] },
 

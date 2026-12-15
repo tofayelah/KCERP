@@ -88,6 +88,25 @@ createInertiaApp({
         app.config.globalProperties.route = relativeRoute;
         app.provide('route', relativeRoute);
 
+        app.config.errorHandler = (err, instance, info) => {
+            const msg = String(err?.message || err || '');
+            if (
+                typeof window !== 'undefined' &&
+                (msg.includes('createProvider') ||
+                    msg.includes('Failed to fetch dynamically imported module') ||
+                    msg.includes('Importing a module script failed'))
+            ) {
+                const key = 'inomanage_stale_chunk_reload';
+                const last = Number(sessionStorage.getItem(key) || 0);
+                if (Date.now() - last > 10000) {
+                    sessionStorage.setItem(key, String(Date.now()));
+                    window.location.reload();
+                    return;
+                }
+            }
+            console.error('[App Error]', info, err);
+        };
+
         return app.mount(el);
     },
     progress: {

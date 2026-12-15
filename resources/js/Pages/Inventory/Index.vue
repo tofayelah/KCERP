@@ -22,6 +22,18 @@ const props = defineProps({
         type: Array,
         default: () => [],
     },
+    transferInvoices: {
+        type: Array,
+        default: () => [],
+    },
+    company: {
+        type: Object,
+        default: () => ({ name: 'My Shop', currency_symbol: '৳' }),
+    },
+    printToken: {
+        type: String,
+        default: '',
+    },
     filters: Object,
 });
 
@@ -35,6 +47,45 @@ const isAdjustModalOpen = ref(false);
 const isTransferModalOpen = ref(false);
 const isAuditModalOpen = ref(false);
 const isCameraModalOpen = ref(false);
+const previewInvoice = ref(null);
+const isInvoiceModalOpen = ref(false);
+
+function formatMoney(val) {
+    const sym = props.company?.currency_symbol || '৳';
+    return `${sym}${Number(val || 0).toLocaleString('en-US', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+    })}`;
+}
+
+function openInvoicePreview(inv) {
+    if (!inv) return;
+    previewInvoice.value = inv;
+    isInvoiceModalOpen.value = true;
+}
+
+function openInvoiceByNo(invoiceNoOrId) {
+    if (!invoiceNoOrId) return;
+    const target = String(invoiceNoOrId).trim().toLowerCase();
+    const found = (props.transferInvoices || []).find(
+        (inv) =>
+            String(inv.invoice_no || '').toLowerCase() === target ||
+            String(inv.id) === target
+    );
+    if (found) {
+        openInvoicePreview(found);
+    }
+}
+
+function getInvoicePrintUrl(inv, autoPrint = true) {
+    if (!inv) return '#';
+    const base = route('inventory.transfers.invoice', inv.id);
+    const params = new URLSearchParams();
+    if (props.printToken) params.set('pt', props.printToken);
+    if (autoPrint) params.set('autoprint', '1');
+    const qs = params.toString();
+    return qs ? `${base}?${qs}` : base;
+}
 
 // Audit Cycle Count State
 const auditWarehouseId = ref(props.warehouseFilter || props.warehouses[0]?.id || '');
@@ -51,12 +102,46 @@ const adjustForm = useForm({
     reason: '',
 });
 
+// Warehouse vs Branch Classification
+const hasExplicitWarehouseType = computed(() =>
+    (props.warehouses || []).some((w) => w.type === 'warehouse')
+);
+
+function isWarehouseHub(w) {
+    if (!w) return false;
+    if (hasExplicitWarehouseType.value) return w.type === 'warehouse';
+    return Boolean(w.is_default);
+}
+
+const mainWarehouseHubs = computed(() => {
+    const list = (props.warehouses || []).filter(isWarehouseHub);
+    return list.length > 0 ? list : (props.warehouses || []).slice(0, 1);
+});
+
+const defaultMainWarehouse = computed(() => {
+    return (
+        mainWarehouseHubs.value.find((w) => w.is_default) ||
+        mainWarehouseHubs.value[0] ||
+        props.warehouses?.[0] ||
+        null
+    );
+});
+
+const branchOutlets = computed(() => {
+    const list = (props.warehouses || []).filter((w) => !isWarehouseHub(w));
+    if (list.length > 0) return list;
+    return (props.warehouses || []).filter((w) => String(w.id) !== String(defaultMainWarehouse.value?.id));
+});
+
 // Smart Multi-Shop Stock Transfer State
+// Transfer Direction: 'warehouse_to_branch' | 'branch_to_warehouse'
+const transferDirection = ref('warehouse_to_branch');
 let allocCounter = 1;
 const makeAllocId = () => `alloc-${allocCounter++}`;
 
-const transferFromWarehouseId = ref(props.warehouses[0]?.id || '');
-const defaultToWarehouseId = ref(props.warehouses[1]?.id || '');
+const transferFromWarehouseId = ref(defaultMainWarehouse.value?.id || props.warehouses[0]?.id || '');
+const defaultToWarehouseId = ref('');
+const branchReturnToWarehouseId = ref(defaultMainWarehouse.value?.id || props.warehouses[0]?.id || '');
 const transferReason = ref('');
 const transferVoucherQuery = ref('');
 const showVoucherDropdown = ref(false);
@@ -68,26 +153,105 @@ const transferItems = ref([]);
 const isSubmittingTransfer = ref(false);
 
 const transferForm = useForm({
-    from_warehouse_id: props.warehouses[0]?.id || '',
+    transfer_direction: 'warehouse_to_branch',
+    from_warehouse_id: defaultMainWarehouse.value?.id || props.warehouses[0]?.id || '',
     voucher_no: '',
     reason: '',
     transfers: [],
 });
 
+const isBranchToWarehouse = computed(() => transferDirection.value === 'branch_to_warehouse');
+
+const sourceLocationOptions = computed(() => {
+    if (isBranchToWarehouse.value) {
+        return branchOutlets.value.length > 0 ? branchOutlets.value : props.warehouses || [];
+    }
+    return mainWarehouseHubs.value.length > 0 ? mainWarehouseHubs.value : props.warehouses || [];
+});
+
 const destinationWarehouses = computed(() => {
+    if (isBranchToWarehouse.value) {
+        return mainWarehouseHubs.value.filter((w) => String(w.id) !== String(transferFromWarehouseId.value));
+    }
+    const preferredBranches = branchOutlets.value.filter((w) => String(w.id) !== String(transferFromWarehouseId.value));
+    if (preferredBranches.length > 0) return preferredBranches;
     return (props.warehouses || []).filter((w) => String(w.id) !== String(transferFromWarehouseId.value));
 });
 
+const targetMainWarehouseObj = computed(() => {
+    return (
+        (props.warehouses || []).find((w) => String(w.id) === String(branchReturnToWarehouseId.value)) ||
+        defaultMainWarehouse.value ||
+        null
+    );
+});
+
+function setTransferDirection(mode) {
+    if (transferDirection.value === mode) return;
+    transferDirection.value = mode;
+    selectedTransferVoucher.value = null;
+    transferVoucherQuery.value = '';
+    showVoucherDropdown.value = false;
+    transferBarcodeQuery.value = '';
+    showTransferProductDropdown.value = false;
+    transferItems.value = [];
+    transferReason.value = '';
+    transferFeedback.value = null;
+
+    if (mode === 'branch_to_warehouse') {
+        transferFromWarehouseId.value = branchOutlets.value[0]?.id || '';
+        branchReturnToWarehouseId.value = defaultMainWarehouse.value?.id || mainWarehouseHubs.value[0]?.id || '';
+    } else {
+        transferFromWarehouseId.value = defaultMainWarehouse.value?.id || mainWarehouseHubs.value[0]?.id || '';
+        defaultToWarehouseId.value = '';
+    }
+}
+
 watch(transferFromWarehouseId, (newFromId) => {
     const dests = destinationWarehouses.value;
-    if (!dests.some((w) => String(w.id) === String(defaultToWarehouseId.value))) {
-        defaultToWarehouseId.value = dests[0]?.id || '';
+    if (isBranchToWarehouse.value) {
+        if (!dests.some((w) => String(w.id) === String(branchReturnToWarehouseId.value))) {
+            branchReturnToWarehouseId.value = dests[0]?.id || '';
+        }
+        transferItems.value.forEach((item) => {
+            item.allocations.forEach((alloc) => {
+                alloc.to_warehouse_id = branchReturnToWarehouseId.value;
+            });
+        });
+    } else {
+        if (defaultToWarehouseId.value && !dests.some((w) => String(w.id) === String(defaultToWarehouseId.value))) {
+            defaultToWarehouseId.value = '';
+        }
+        transferItems.value.forEach((item) => {
+            item.allocations.forEach((alloc) => {
+                if (String(alloc.to_warehouse_id) === String(newFromId)) {
+                    alloc.to_warehouse_id = '';
+                }
+            });
+        });
     }
+});
+
+watch(defaultToWarehouseId, (newTargetId) => {
+    if (isBranchToWarehouse.value || !newTargetId) return;
+    transferItems.value.forEach((item) => {
+        if (item.allocations.length === 1) {
+            item.allocations[0].to_warehouse_id = newTargetId;
+        } else {
+            item.allocations.forEach((alloc) => {
+                if (!alloc.to_warehouse_id) {
+                    alloc.to_warehouse_id = newTargetId;
+                }
+            });
+        }
+    });
+});
+
+watch(branchReturnToWarehouseId, (newTargetId) => {
+    if (!isBranchToWarehouse.value) return;
     transferItems.value.forEach((item) => {
         item.allocations.forEach((alloc) => {
-            if (String(alloc.to_warehouse_id) === String(newFromId)) {
-                alloc.to_warehouse_id = dests[0]?.id || '';
-            }
+            alloc.to_warehouse_id = newTargetId;
         });
     });
 });
@@ -151,6 +315,18 @@ const filteredPurchaseVouchers = computed(() => {
 const filteredTransferProducts = computed(() => {
     const q = transferBarcodeQuery.value.trim().toLowerCase();
     if (!q) return [];
+
+    if (isBranchToWarehouse.value) {
+        // Branch -> Warehouse: STRICTLY barcode-only matching
+        return (props.productsList || [])
+            .filter((p) => {
+                const bc = String(p.barcode || '').trim().toLowerCase();
+                const alt = String(p.alternate_barcode || '').trim().toLowerCase();
+                return (bc && bc.includes(q)) || (alt && alt.includes(q));
+            })
+            .slice(0, 10);
+    }
+
     return (props.productsList || [])
         .filter((p) => {
             const haystack = `${p.name || ''} ${p.size_style || ''} ${p.sku || ''} ${p.barcode || ''} ${p.alternate_barcode || ''}`.toLowerCase();
@@ -165,42 +341,123 @@ const transferDestinationSummary = computed(() => {
     for (const item of transferItems.value) {
         for (const alloc of item.allocations || []) {
             const qty = Number(alloc.quantity || 0);
-            if (!alloc.to_warehouse_id || qty <= 0) continue;
-            const key = Number(alloc.to_warehouse_id);
-            byWh.set(key, Number(((byWh.get(key) || 0) + qty).toFixed(4)));
+            const targetId = isBranchToWarehouse.value
+                ? Number(branchReturnToWarehouseId.value || alloc.to_warehouse_id || 0)
+                : Number(alloc.to_warehouse_id || 0);
+            if (!targetId || qty <= 0) continue;
+            byWh.set(targetId, Number(((byWh.get(targetId) || 0) + qty).toFixed(4)));
             totalUnits = Number((totalUnits + qty).toFixed(4));
         }
     }
     const shops = [];
     for (const [whId, qty] of byWh.entries()) {
         const w = (props.warehouses || []).find((wh) => Number(wh.id) === whId);
-        shops.push({ id: whId, name: w?.name || `Shop #${whId}`, quantity: qty });
+        shops.push({ id: whId, name: w?.name || `Location #${whId}`, quantity: qty });
     }
     return { shops, totalUnits };
 });
 
+const hasMissingTargetBranch = computed(() => {
+    if (isBranchToWarehouse.value || transferItems.value.length === 0) return false;
+    return transferItems.value.some((item) =>
+        (item.allocations || []).some((alloc) => Number(alloc.quantity || 0) > 0 && !alloc.to_warehouse_id)
+    );
+});
+
 const transferValidationError = computed(() => {
-    if (!transferFromWarehouseId.value) return 'Please select a source warehouse.';
-    if (destinationWarehouses.value.length === 0) {
-        return 'Add at least one more Shop / Outlet in Branches & Outlets to transfer stock.';
+    if (!transferFromWarehouseId.value) {
+        return isBranchToWarehouse.value
+            ? 'Please select a source Branch / Outlet.'
+            : 'Please select a source Main Warehouse.';
+    }
+    if (isBranchToWarehouse.value) {
+        if (!branchReturnToWarehouseId.value) {
+            return 'Please select the destination Main Warehouse.';
+        }
+        if (String(transferFromWarehouseId.value) === String(branchReturnToWarehouseId.value)) {
+            return 'Source Branch and destination Main Warehouse must be different.';
+        }
+    } else if (destinationWarehouses.value.length === 0) {
+        return 'Add at least one Branch / Outlet in Branches & Outlets to transfer stock.';
     }
     if (transferItems.value.length === 0) return '';
+
+    let totalEnteredUnits = 0;
     for (const item of transferItems.value) {
         const label = item.size_style ? `${item.name} / ${item.size_style}` : item.name;
         const avail = getItemAvailable(item);
         const alloc = getItemAllocated(item);
+        totalEnteredUnits = Number((totalEnteredUnits + alloc).toFixed(4));
         if (alloc > avail + 1e-9) {
-            return `"${label}" allocated qty (${alloc}) exceeds available stock (${avail}) in source warehouse.`;
+            return `"${label}" quantity (${alloc}) exceeds available stock (${avail}) in ${isBranchToWarehouse.value ? 'selected branch' : 'source warehouse'}.`;
         }
-        if (hasDuplicateShops(item)) {
+        if (!isBranchToWarehouse.value && hasDuplicateShops(item)) {
             return `"${label}" has the same destination shop selected twice. Combine or pick another shop.`;
         }
     }
+    if (totalEnteredUnits <= 0) {
+        return isBranchToWarehouse.value
+            ? 'Enter a return quantity greater than 0.'
+            : 'Enter a transfer quantity greater than 0.';
+    }
+    if (!isBranchToWarehouse.value && hasMissingTargetBranch.value) {
+        return 'Target Branch is mandatory! Please select a Target Branch before submitting transfer.';
+    }
     if (transferDestinationSummary.value.totalUnits <= 0) {
-        return 'Enter a transfer quantity greater than 0 for at least one shop.';
+        return isBranchToWarehouse.value
+            ? 'Enter a return quantity greater than 0.'
+            : 'Enter a transfer quantity greater than 0 for at least one branch.';
     }
     return '';
 });
+
+function onVoucherQueryInput() {
+    showVoucherDropdown.value = true;
+    showTransferProductDropdown.value = false;
+    if (
+        selectedTransferVoucher.value &&
+        transferVoucherQuery.value.trim().toLowerCase() !==
+            String(selectedTransferVoucher.value.voucher_no || '').trim().toLowerCase()
+    ) {
+        selectedTransferVoucher.value = null;
+    }
+}
+
+function handleVoucherSearchSubmit() {
+    if (isBranchToWarehouse.value) return;
+    const q = transferVoucherQuery.value.trim().toLowerCase();
+    if (!q) {
+        showVoucherDropdown.value = true;
+        return;
+    }
+
+    const list = props.purchaseVouchers || [];
+    const exactMatch = list.find(
+        (v) =>
+            String(v.voucher_no || '').trim().toLowerCase() === q ||
+            String(v.order_number || '').trim().toLowerCase() === q ||
+            (v.supplier_invoice_no && String(v.supplier_invoice_no).trim().toLowerCase() === q)
+    );
+    if (exactMatch) {
+        loadVoucherIntoTransfer(exactMatch);
+        return;
+    }
+
+    const matches = filteredPurchaseVouchers.value;
+    if (matches.length === 1) {
+        loadVoucherIntoTransfer(matches[0]);
+        return;
+    }
+
+    showVoucherDropdown.value = true;
+    if (matches.length === 0) {
+        playScanError();
+        transferFeedback.value = {
+            type: 'error',
+            text: `No pending PV voucher found matching "${transferVoucherQuery.value.trim()}".`,
+        };
+    }
+}
 
 function loadVoucherIntoTransfer(voucher) {
     if (!voucher) return;
@@ -212,15 +469,21 @@ function loadVoucherIntoTransfer(voucher) {
         transferFromWarehouseId.value = Number(voucher.warehouse_id);
     }
 
-    const dests = (props.warehouses || []).filter((w) => String(w.id) !== String(transferFromWarehouseId.value));
-    const firstDestId = dests.some((w) => String(w.id) === String(defaultToWarehouseId.value))
-        ? defaultToWarehouseId.value
-        : dests[0]?.id || '';
-    defaultToWarehouseId.value = firstDestId;
+    // Keep Target Branch open/empty unless the user already selected a valid destination branch
+    const dests = destinationWarehouses.value;
+    const chosenDestId =
+        defaultToWarehouseId.value && dests.some((w) => String(w.id) === String(defaultToWarehouseId.value))
+            ? defaultToWarehouseId.value
+            : '';
+    defaultToWarehouseId.value = chosenDestId;
 
+    // Auto-select full remaining invoice quantity for all items (editable downward)
+    let totalLoadedQty = 0;
     transferItems.value = (voucher.items || []).map((it) => {
         const avail = getProductWarehouseStock(it.product_id, transferFromWarehouseId.value);
-        const initialQty = avail > 0 ? Math.min(Number(it.purchased_qty || 0), avail) : 0;
+        const remainingFromVoucher = Number(it.remaining_qty ?? it.purchased_qty ?? 0);
+        const initialQty = avail > 0 ? Math.min(remainingFromVoucher, avail) : 0;
+        totalLoadedQty = Number((totalLoadedQty + initialQty).toFixed(4));
         return {
             product_id: it.product_id,
             name: it.name,
@@ -228,10 +491,12 @@ function loadVoucherIntoTransfer(voucher) {
             sku: it.sku || '',
             barcode: it.barcode || '',
             purchased_qty: Number(it.purchased_qty || 0),
+            transferred_qty: Number(it.transferred_qty || 0),
+            remaining_qty: remainingFromVoucher,
             allocations: [
                 {
                     id: makeAllocId(),
-                    to_warehouse_id: firstDestId,
+                    to_warehouse_id: chosenDestId,
                     quantity: initialQty,
                 },
             ],
@@ -242,7 +507,9 @@ function loadVoucherIntoTransfer(voucher) {
     playScanSuccess();
     transferFeedback.value = {
         type: 'success',
-        text: `Loaded ${transferItems.value.length} item(s) from ${voucher.voucher_no}. Adjust qty or click "+ Split Shop" to distribute across shops.`,
+        text: chosenDestId
+            ? `Loaded full invoice qty (${totalLoadedQty} pcs across ${transferItems.value.length} item(s)) from ${voucher.voucher_no}. Edit quantities manually if you want to reduce or split.`
+            : `Loaded full invoice qty (${totalLoadedQty} pcs across ${transferItems.value.length} item(s)) from ${voucher.voucher_no}. Please select a Target Branch (mandatory) before transfer — you can also edit any qty manually.`,
     };
 }
 
@@ -252,6 +519,9 @@ function clearSelectedVoucher() {
     transferItems.value = [];
     transferReason.value = '';
     transferFeedback.value = null;
+    if (!isBranchToWarehouse.value) {
+        defaultToWarehouseId.value = '';
+    }
 }
 
 function addProductToTransfer(prod, initialQty = 1) {
@@ -268,13 +538,13 @@ function addProductToTransfer(prod, initialQty = 1) {
             playScanSuccess();
             transferFeedback.value = {
                 type: 'success',
-                text: `Increased "${label}" transfer qty (+1). Available left: ${getItemRemaining(existing)}.`,
+                text: `Increased "${label}" quantity (+1). Available left: ${getItemRemaining(existing)}.`,
             };
         } else {
             playScanError();
             transferFeedback.value = {
                 type: 'error',
-                text: `"${label}" is already at max available stock (${avail}) in source warehouse.`,
+                text: `"${label}" is already at max available stock (${avail}) in ${isBranchToWarehouse.value ? 'selected branch' : 'source warehouse'}.`,
             };
         }
         transferBarcodeQuery.value = '';
@@ -282,7 +552,9 @@ function addProductToTransfer(prod, initialQty = 1) {
         return;
     }
 
-    const destId = defaultToWarehouseId.value || destinationWarehouses.value[0]?.id || '';
+    const destId = isBranchToWarehouse.value
+        ? branchReturnToWarehouseId.value || defaultMainWarehouse.value?.id || ''
+        : defaultToWarehouseId.value || '';
     const qty = avail > 0 ? Math.min(Number(initialQty || 1), avail) : 0;
 
     transferItems.value.unshift({
@@ -306,8 +578,10 @@ function addProductToTransfer(prod, initialQty = 1) {
         type: avail > 0 ? 'success' : 'error',
         text:
             avail > 0
-                ? `Added "${label}" (Available in source: ${avail}). Set qty or click "+ Split Shop".`
-                : `Added "${label}", but 0 stock available in selected source warehouse.`,
+                ? isBranchToWarehouse.value
+                    ? `Scanned "${label}" (Branch Stock: ${avail}). Set quantity to return to ${targetMainWarehouseObj.value?.name || 'Main Warehouse'}.`
+                    : `Added "${label}" (Available in source: ${avail}). Set qty or click "+ Split Shop".`
+                : `Added "${label}", but 0 stock available in ${isBranchToWarehouse.value ? 'selected branch' : 'selected source warehouse'}.`,
     };
     transferBarcodeQuery.value = '';
     showTransferProductDropdown.value = false;
@@ -317,6 +591,47 @@ async function handleTransferBarcodeScan(rawCode) {
     const code = String(rawCode || transferBarcodeQuery.value || '').trim();
     if (!code) return;
     const lower = code.toLowerCase();
+
+    if (isBranchToWarehouse.value) {
+        // Branch -> Warehouse: STRICTLY match Barcode / Alternate Barcode only
+        const exactBarcode = (props.productsList || []).find(
+            (p) =>
+                (p.barcode && String(p.barcode).trim().toLowerCase() === lower) ||
+                (p.alternate_barcode && String(p.alternate_barcode).trim().toLowerCase() === lower)
+        );
+        if (exactBarcode) {
+            addProductToTransfer(exactBarcode, 1);
+            return;
+        }
+
+        if (filteredTransferProducts.value.length === 1) {
+            addProductToTransfer(filteredTransferProducts.value[0], 1);
+            return;
+        }
+
+        try {
+            const res = await axios.get(route('products.lookup-barcode'), { params: { barcode: code } });
+            if (res.data?.found && res.data?.product) {
+                const apiProd = res.data.product;
+                const apiBc = String(apiProd.barcode || '').trim().toLowerCase();
+                const apiAlt = String(apiProd.alternate_barcode || '').trim().toLowerCase();
+                if (apiBc === lower || apiAlt === lower) {
+                    const matchedLocal = (props.productsList || []).find((p) => Number(p.id) === Number(apiProd.id));
+                    addProductToTransfer(matchedLocal || apiProd, 1);
+                    return;
+                }
+            }
+        } catch {
+            // fall through to not found feedback
+        }
+
+        playScanError();
+        transferFeedback.value = {
+            type: 'error',
+            text: `Barcode "${code}" not found. Branch → Main Warehouse transfer accepts product Barcodes only.`,
+        };
+        return;
+    }
 
     const exactLocal = (props.productsList || []).find(
         (p) =>
@@ -362,7 +677,13 @@ function addSplitAllocation(item) {
     const avail = getItemAvailable(item);
     const allocated = getItemAllocated(item);
     let suggestedQty = 0;
-    if (item.purchased_qty !== null && item.purchased_qty !== undefined) {
+    if (item.remaining_qty !== null && item.remaining_qty !== undefined) {
+        const targetCap = Math.min(Number(item.remaining_qty), avail);
+        suggestedQty = Math.max(0, Number((targetCap - allocated).toFixed(4)));
+        if (suggestedQty === 0 && avail > allocated) {
+            suggestedQty = Math.max(0, Number((avail - allocated).toFixed(4)));
+        }
+    } else if (item.purchased_qty !== null && item.purchased_qty !== undefined) {
         const targetCap = Math.min(Number(item.purchased_qty), avail);
         suggestedQty = Math.max(0, Number((targetCap - allocated).toFixed(4)));
         if (suggestedQty === 0 && avail > allocated) {
@@ -449,10 +770,21 @@ function openTransferModal(product = null) {
     transferReason.value = '';
     transferItems.value = [];
 
-    const initialFrom = warehouseFilter.value ? Number(warehouseFilter.value) : props.warehouses[0]?.id || '';
-    transferFromWarehouseId.value = initialFrom;
-    const firstDest = (props.warehouses || []).find((w) => String(w.id) !== String(initialFrom));
-    defaultToWarehouseId.value = firstDest?.id || '';
+    const filteredWh = warehouseFilter.value
+        ? (props.warehouses || []).find((w) => String(w.id) === String(warehouseFilter.value))
+        : null;
+
+    if (filteredWh && !isWarehouseHub(filteredWh) && branchOutlets.value.length > 0) {
+        transferDirection.value = 'branch_to_warehouse';
+        transferFromWarehouseId.value = filteredWh.id;
+        branchReturnToWarehouseId.value = defaultMainWarehouse.value?.id || mainWarehouseHubs.value[0]?.id || '';
+    } else {
+        transferDirection.value = 'warehouse_to_branch';
+        const initialFrom = filteredWh?.id || defaultMainWarehouse.value?.id || props.warehouses[0]?.id || '';
+        transferFromWarehouseId.value = initialFrom;
+        defaultToWarehouseId.value = '';
+        branchReturnToWarehouseId.value = defaultMainWarehouse.value?.id || props.warehouses[0]?.id || '';
+    }
 
     if (product && product.id) {
         const localProd = (props.productsList || []).find((p) => Number(p.id) === Number(product.id)) || product;
@@ -665,10 +997,13 @@ function submitTransfer() {
     for (const item of transferItems.value) {
         for (const alloc of item.allocations || []) {
             const qty = Number(alloc.quantity || 0);
-            if (alloc.to_warehouse_id && qty > 0) {
+            const targetWhId = isBranchToWarehouse.value
+                ? Number(branchReturnToWarehouseId.value || alloc.to_warehouse_id || 0)
+                : Number(alloc.to_warehouse_id || 0);
+            if (targetWhId && qty > 0) {
                 flattened.push({
                     product_id: Number(item.product_id),
-                    to_warehouse_id: Number(alloc.to_warehouse_id),
+                    to_warehouse_id: targetWhId,
                     quantity: qty,
                 });
             }
@@ -683,9 +1018,15 @@ function submitTransfer() {
         return;
     }
 
+    const existingInvoiceIds = new Set((props.transferInvoices || []).map((inv) => Number(inv.id)));
+    const wasWarehouseToBranch = !isBranchToWarehouse.value;
+
+    transferForm.transfer_direction = transferDirection.value;
     transferForm.from_warehouse_id = Number(transferFromWarehouseId.value);
-    transferForm.voucher_no = selectedTransferVoucher.value?.voucher_no || '';
-    transferForm.reason = transferReason.value || '';
+    transferForm.voucher_no = isBranchToWarehouse.value ? '' : selectedTransferVoucher.value?.voucher_no || '';
+    transferForm.reason =
+        transferReason.value ||
+        (isBranchToWarehouse.value ? 'Branch to Main Warehouse Return Transfer (Barcode)' : '');
     transferForm.transfers = flattened;
 
     isSubmittingTransfer.value = true;
@@ -701,6 +1042,13 @@ function submitTransfer() {
             transferReason.value = '';
             transferFeedback.value = null;
             playScanSuccess();
+
+            const newlyCreated = (props.transferInvoices || []).filter(
+                (inv) => !existingInvoiceIds.has(Number(inv.id))
+            );
+            if (wasWarehouseToBranch && newlyCreated.length === 1) {
+                openInvoicePreview(newlyCreated[0]);
+            }
         },
         onError: () => {
             isSubmittingTransfer.value = false;
@@ -1073,8 +1421,20 @@ const productOptions = computed(() => {
                                     {{ Number(m.quantity) > 0 ? '+' : '' }}{{ Number(m.quantity) }}
                                 </td>
 
-                                <td class="py-3 px-4 text-slate-600 max-w-[200px] lg:max-w-[280px] truncate" :title="m.reason || m.reference_type">
-                                    {{ (m.reason || m.reference_type) ? ((m.reason || m.reference_type).length > 50 ? (m.reason || m.reference_type).slice(0, 50) + '...' : (m.reason || m.reference_type)) : '—' }}
+                                <td class="py-3 px-4 text-slate-600 max-w-[220px] lg:max-w-[300px]" :title="m.reason || m.reference_type">
+                                    <div class="flex items-center gap-1.5">
+                                        <button
+                                            v-if="m.transfer_invoice_no"
+                                            type="button"
+                                            @click="openInvoiceByNo(m.transfer_invoice_no)"
+                                            class="font-mono font-bold text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 shrink-0 transition"
+                                        >
+                                            {{ m.transfer_invoice_no }}
+                                        </button>
+                                        <span class="truncate">
+                                            {{ (m.reason || m.reference_type) ? ((m.reason || m.reference_type).length > 50 ? (m.reason || m.reference_type).slice(0, 50) + '...' : (m.reason || m.reference_type)) : '—' }}
+                                        </span>
+                                    </div>
                                 </td>
                             </tr>
                         </tbody>
@@ -1193,71 +1553,119 @@ const productOptions = computed(() => {
             </div>
         </Modal>
 
-        <!-- Smart Multi-Shop Inter-Warehouse Stock Transfer Modal -->
+        <!-- Smart Inter-Warehouse Stock Transfer Modal (Warehouse <-> Branch) -->
         <Modal :show="isTransferModalOpen" @close="isTransferModalOpen = false" max-width="5xl">
             <div class="p-5 sm:p-6">
-                <!-- Header -->
-                <div class="flex items-start justify-between pb-4 border-b border-slate-100 mb-4">
+                <!-- Header + Direction Switcher -->
+                <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100 mb-4">
                     <div class="flex items-center gap-3">
-                        <div class="w-10 h-10 rounded-xl bg-gradient-to-tr from-indigo-600 to-violet-600 text-white flex items-center justify-center shadow-md shadow-indigo-500/20 shrink-0">
+                        <div
+                            class="w-10 h-10 rounded-xl text-white flex items-center justify-center shadow-md shrink-0"
+                            :class="isBranchToWarehouse ? 'bg-gradient-to-tr from-emerald-600 to-teal-500 shadow-emerald-500/20' : 'bg-gradient-to-tr from-indigo-600 to-violet-600 shadow-indigo-500/20'"
+                        >
                             <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4" />
                             </svg>
                         </div>
                         <div>
-                            <h2 class="text-base font-extrabold text-slate-900">Inter-Warehouse Stock Transfer &amp; Multi-Shop Split</h2>
-                            <p class="text-xs text-slate-500 mt-0.5">Search a Purchase Voucher or scan Barcode, then split custom quantities across multiple shops</p>
+                            <h2 class="text-base font-extrabold text-slate-900">
+                                {{ isBranchToWarehouse ? 'Branch → Main Warehouse Return Transfer' : 'Warehouse → Branch Stock Transfer' }}
+                            </h2>
+                            <p class="text-xs text-slate-500 mt-0.5">
+                                <template v-if="isBranchToWarehouse">
+                                    Scan <strong>Barcode only</strong>, enter Quantity, and transfer back to add directly to Main Warehouse stock
+                                </template>
+                                <template v-else>
+                                    Search a Purchase Voucher or scan Barcode, then split custom quantities across branches
+                                </template>
+                            </p>
                         </div>
                     </div>
-                    <button type="button" @click="isTransferModalOpen = false" class="text-slate-400 hover:text-slate-600 p-1">
-                        <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
-                        </svg>
-                    </button>
+
+                    <div class="flex items-center gap-2 self-end sm:self-center">
+                        <!-- Segmented Direction Switch -->
+                        <div class="inline-flex p-1 rounded-xl bg-slate-100 border border-slate-200">
+                            <button
+                                type="button"
+                                @click="setTransferDirection('warehouse_to_branch')"
+                                class="px-3 py-1.5 rounded-lg text-[11px] font-bold transition flex items-center gap-1"
+                                :class="!isBranchToWarehouse ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'"
+                            >
+                                <span>Warehouse &rarr; Branch</span>
+                            </button>
+                            <button
+                                type="button"
+                                @click="setTransferDirection('branch_to_warehouse')"
+                                class="px-3 py-1.5 rounded-lg text-[11px] font-bold transition flex items-center gap-1"
+                                :class="isBranchToWarehouse ? 'bg-emerald-600 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'"
+                            >
+                                <span>Branch &rarr; Warehouse</span>
+                            </button>
+                        </div>
+                        <button type="button" @click="isTransferModalOpen = false" class="text-slate-400 hover:text-slate-600 p-1">
+                            <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                            </svg>
+                        </button>
+                    </div>
                 </div>
 
                 <form @submit.prevent="submitTransfer" class="space-y-4">
-                    <!-- Top Setup Grid: From Hub + Voucher Search + Barcode Search -->
-                    <div class="grid grid-cols-1 lg:grid-cols-12 gap-3 bg-slate-50/90 p-3.5 rounded-2xl border border-slate-200/80">
-                        <!-- Source Warehouse -->
+                    <!-- MODE A: WAREHOUSE -> BRANCH -->
+                    <div
+                        v-if="!isBranchToWarehouse"
+                        class="grid grid-cols-1 lg:grid-cols-12 gap-3 bg-slate-50/90 p-3.5 rounded-2xl border border-slate-200/80"
+                    >
+                        <!-- Source Main Warehouse -->
                         <div class="lg:col-span-3">
-                            <label class="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">From Warehouse *</label>
+                            <label class="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">From Main Warehouse *</label>
                             <select
                                 v-model="transferFromWarehouseId"
                                 required
                                 class="w-full px-3 py-2 rounded-xl text-xs font-semibold bg-white border border-slate-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
                             >
-                                <option v-for="w in warehouses" :key="w.id" :value="w.id">
+                                <option v-for="w in sourceLocationOptions" :key="w.id" :value="w.id">
                                     {{ w.name }} ({{ w.code }})
                                 </option>
                             </select>
                         </div>
 
-                        <!-- Purchase Voucher Search -->
+                        <!-- Purchase Voucher Search (PV Only — Manual Type + Enter) -->
                         <div class="lg:col-span-4 relative">
-                            <label class="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">Search Purchase Voucher</label>
-                            <div class="relative">
-                                <input
-                                    type="text"
-                                    v-model="transferVoucherQuery"
-                                    @focus="showVoucherDropdown = true"
-                                    @input="showVoucherDropdown = true"
-                                    placeholder="Search PV-2026-..., Supplier or Invoice..."
-                                    class="w-full pl-8 pr-8 py-2 rounded-xl text-xs bg-white border border-slate-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
-                                />
-                                <svg class="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                                </svg>
-                                <button
-                                    v-if="selectedTransferVoucher || transferVoucherQuery"
-                                    type="button"
-                                    @click="clearSelectedVoucher"
-                                    class="absolute right-2 top-2 text-slate-400 hover:text-rose-500"
-                                    title="Clear voucher"
-                                >
-                                    <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                            <label class="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">Search Purchase Voucher (PV)</label>
+                            <div class="flex items-center gap-1.5">
+                                <div class="relative flex-1">
+                                    <input
+                                        type="text"
+                                        data-ignore-barcode-scanner
+                                        v-model="transferVoucherQuery"
+                                        @focus="showVoucherDropdown = true; showTransferProductDropdown = false"
+                                        @input="onVoucherQueryInput"
+                                        @keydown.enter.prevent="handleVoucherSearchSubmit()"
+                                        placeholder="Type PV-2026-..., Supplier or Invoice + Enter..."
+                                        class="w-full pl-8 pr-8 py-2 rounded-xl text-xs bg-white border border-slate-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
+                                    />
+                                    <svg class="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
                                     </svg>
+                                    <button
+                                        v-if="selectedTransferVoucher || transferVoucherQuery"
+                                        type="button"
+                                        @click="clearSelectedVoucher"
+                                        class="absolute right-2 top-2 text-slate-400 hover:text-rose-500"
+                                        title="Clear voucher"
+                                    >
+                                        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                                        </svg>
+                                    </button>
+                                </div>
+                                <button
+                                    type="button"
+                                    @click="handleVoucherSearchSubmit()"
+                                    class="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shrink-0 transition"
+                                >
+                                    Search
                                 </button>
                             </div>
 
@@ -1267,7 +1675,7 @@ const productOptions = computed(() => {
                                 class="absolute left-0 right-0 mt-1.5 bg-white border border-slate-200 rounded-xl shadow-xl z-30 max-h-60 overflow-y-auto divide-y divide-slate-100"
                             >
                                 <div class="flex items-center justify-between px-3 py-1.5 bg-slate-50 text-[10px] font-bold uppercase text-slate-500 sticky top-0">
-                                    <span>Approved Purchase Vouchers ({{ filteredPurchaseVouchers.length }})</span>
+                                    <span>Pending PV Vouchers ({{ filteredPurchaseVouchers.length }})</span>
                                     <button type="button" @click="showVoucherDropdown = false" class="text-indigo-600 hover:underline">Close</button>
                                 </div>
                                 <button
@@ -1278,21 +1686,29 @@ const productOptions = computed(() => {
                                     class="w-full text-left px-3 py-2 hover:bg-indigo-50/70 transition flex items-start justify-between gap-2"
                                 >
                                     <div class="min-w-0">
-                                        <div class="text-xs font-extrabold text-indigo-700 truncate">
-                                            {{ v.voucher_no }}
-                                            <span v-if="v.supplier_invoice_no" class="text-[10px] font-mono text-slate-400 font-normal ml-1">({{ v.supplier_invoice_no }})</span>
+                                        <div class="text-xs font-extrabold text-indigo-700 truncate flex items-center gap-1.5">
+                                            <span>{{ v.voucher_no }}</span>
+                                            <span
+                                                v-if="v.is_partially_transferred"
+                                                class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 text-[9px] font-bold uppercase"
+                                            >
+                                                Partial
+                                            </span>
+                                            <span v-if="v.supplier_invoice_no" class="text-[10px] font-mono text-slate-400 font-normal">({{ v.supplier_invoice_no }})</span>
                                         </div>
                                         <div class="text-[11px] text-slate-600 truncate">{{ v.supplier_name }} &bull; {{ v.warehouse_name }}</div>
                                     </div>
                                     <div class="text-right shrink-0">
                                         <span class="inline-block px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold font-mono">
-                                            {{ v.total_qty }} pcs
+                                            {{ v.total_qty }} pcs left
                                         </span>
-                                        <div class="text-[10px] text-slate-400 mt-0.5">{{ v.items.length }} item(s)</div>
+                                        <div class="text-[10px] text-slate-400 mt-0.5">
+                                            {{ v.items.length }} item(s)<span v-if="v.is_partially_transferred"> &bull; of {{ v.purchased_total_qty }}</span>
+                                        </div>
                                     </div>
                                 </button>
                                 <div v-if="filteredPurchaseVouchers.length === 0" class="px-3 py-4 text-center text-xs text-slate-400">
-                                    No approved purchase vouchers found.
+                                    No PV vouchers with remaining stock to transfer.
                                 </div>
                             </div>
                         </div>
@@ -1370,6 +1786,115 @@ const productOptions = computed(() => {
                         </div>
                     </div>
 
+                    <!-- MODE B: BRANCH -> MAIN WAREHOUSE (STRICTLY BARCODE + QUANTITY ONLY) -->
+                    <div
+                        v-else
+                        class="grid grid-cols-1 lg:grid-cols-12 gap-3 bg-emerald-50/60 p-3.5 rounded-2xl border border-emerald-200/80"
+                    >
+                        <!-- Source Branch / Shop -->
+                        <div class="lg:col-span-3">
+                            <label class="block text-[11px] font-bold uppercase tracking-wider text-emerald-800 mb-1">From Branch / Shop *</label>
+                            <select
+                                v-model="transferFromWarehouseId"
+                                required
+                                class="w-full px-3 py-2 rounded-xl text-xs font-semibold bg-white border border-emerald-200 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-100"
+                            >
+                                <option v-for="w in sourceLocationOptions" :key="w.id" :value="w.id">
+                                    {{ w.name }} ({{ w.code }})
+                                </option>
+                            </select>
+                        </div>
+
+                        <!-- Destination Main Warehouse -->
+                        <div class="lg:col-span-3">
+                            <label class="block text-[11px] font-bold uppercase tracking-wider text-emerald-800 mb-1">To Main Warehouse *</label>
+                            <select
+                                v-model="branchReturnToWarehouseId"
+                                required
+                                class="w-full px-3 py-2 rounded-xl text-xs font-semibold bg-white border border-emerald-200 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-100"
+                            >
+                                <option v-for="w in destinationWarehouses" :key="w.id" :value="w.id">
+                                    {{ w.name }} ({{ w.code }})
+                                </option>
+                            </select>
+                        </div>
+
+                        <!-- Barcode-ONLY Scanner Input -->
+                        <div class="lg:col-span-6 relative">
+                            <label class="block text-[11px] font-bold uppercase tracking-wider text-emerald-800 mb-1">
+                                Scan / Enter Barcode Only *
+                                <span class="ml-1 font-normal normal-case text-emerald-600">(Auto-adds to Main Warehouse)</span>
+                            </label>
+                            <div class="flex items-center gap-1.5">
+                                <div class="relative flex-1">
+                                    <input
+                                        type="text"
+                                        v-model="transferBarcodeQuery"
+                                        @focus="showTransferProductDropdown = true"
+                                        @input="showTransferProductDropdown = true"
+                                        @keydown.enter.prevent="handleTransferBarcodeScan()"
+                                        placeholder="Scan or enter exact Product Barcode + Enter..."
+                                        class="w-full pl-8 pr-8 py-2 rounded-xl text-xs font-mono bg-white border border-emerald-300 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-100"
+                                    />
+                                    <svg class="w-3.5 h-3.5 text-emerald-600 absolute left-2.5 top-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v1m6 11h2m-6 0h-2v4m0-11v3m0 0h.01M12 12h4.01M16 20h4M4 12h4m12 0h.01M5 8h2a1 1 0 001-1V5a1 1 0 00-1-1H5a1 1 0 00-1 1v2a1 1 0 001 1zm12 0h2a1 1 0 001-1V5a1 1 0 00-1-1h-2a1 1 0 00-1 1v2a1 1 0 001 1zM5 20h2a1 1 0 001-1v-2a1 1 0 00-1-1H5a1 1 0 00-1 1v2a1 1 0 001 1z" />
+                                    </svg>
+                                    <button
+                                        type="button"
+                                        @click="isCameraModalOpen = true"
+                                        title="Scan barcode with camera"
+                                        class="absolute right-2 top-2 text-emerald-600 hover:text-emerald-800"
+                                    >
+                                        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z" />
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 13a3 3 0 11-6 0 3 3 0 016 0z" />
+                                        </svg>
+                                    </button>
+                                </div>
+                                <button
+                                    type="button"
+                                    @click="handleTransferBarcodeScan()"
+                                    class="px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold shrink-0 transition"
+                                >
+                                    Scan / Add
+                                </button>
+                            </div>
+
+                            <!-- Barcode-only Match Dropdown -->
+                            <div
+                                v-if="showTransferProductDropdown && filteredTransferProducts.length > 0"
+                                class="absolute left-0 right-0 mt-1.5 bg-white border border-emerald-200 rounded-xl shadow-xl z-30 max-h-60 overflow-y-auto divide-y divide-slate-100"
+                            >
+                                <div class="flex items-center justify-between px-3 py-1.5 bg-emerald-50 text-[10px] font-bold uppercase text-emerald-700 sticky top-0">
+                                    <span>Barcode Matches ({{ filteredTransferProducts.length }})</span>
+                                    <button type="button" @click="showTransferProductDropdown = false" class="text-emerald-700 hover:underline">Close</button>
+                                </div>
+                                <button
+                                    v-for="p in filteredTransferProducts"
+                                    :key="p.id"
+                                    type="button"
+                                    @click="addProductToTransfer(p, 1)"
+                                    class="w-full text-left px-3 py-2 hover:bg-emerald-50/70 transition flex items-center justify-between gap-2"
+                                >
+                                    <div class="min-w-0">
+                                        <div class="text-xs font-bold text-slate-900 truncate">
+                                            {{ p.name }}<span v-if="p.size_style" class="text-slate-500 font-normal"> / {{ p.size_style }}</span>
+                                        </div>
+                                        <div class="text-[10px] font-mono text-emerald-700 truncate">
+                                            Barcode: <strong>{{ p.barcode || p.alternate_barcode }}</strong>
+                                        </div>
+                                    </div>
+                                    <span
+                                        class="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold shrink-0"
+                                        :class="getProductWarehouseStock(p.id, transferFromWarehouseId) > 0 ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-rose-50 text-rose-600 border border-rose-200'"
+                                    >
+                                        Branch Stock: {{ getProductWarehouseStock(p.id, transferFromWarehouseId) }}
+                                    </span>
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+
                     <!-- Feedback Banner -->
                     <div
                         v-if="transferFeedback"
@@ -1380,48 +1905,59 @@ const productOptions = computed(() => {
                         <button type="button" @click="transferFeedback = null" class="text-current opacity-60 hover:opacity-100 text-xs font-bold">✕</button>
                     </div>
 
-                    <!-- Default Target Shop Helper Bar -->
+                    <!-- Helper Bar -->
                     <div class="flex flex-wrap items-center justify-between gap-2 px-1">
                         <div class="flex items-center gap-2 flex-wrap">
-                            <span v-if="selectedTransferVoucher" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 text-xs font-bold">
+                            <span v-if="!isBranchToWarehouse && selectedTransferVoucher" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 text-xs font-bold">
                                 Voucher: {{ selectedTransferVoucher.voucher_no }}
+                            </span>
+                            <span v-if="isBranchToWarehouse" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold">
+                                Barcode Only &rarr; {{ targetMainWarehouseObj?.name || 'Main Warehouse' }}
                             </span>
                             <span class="text-xs text-slate-500 font-medium">
                                 {{ transferItems.length }} item(s) in queue
                             </span>
                         </div>
 
-                        <div v-if="destinationWarehouses.length > 0" class="flex items-center gap-2">
-                            <span class="text-[11px] font-semibold text-slate-500">Default Target Shop:</span>
+                        <div v-if="!isBranchToWarehouse && destinationWarehouses.length > 0" class="flex items-center gap-2 flex-wrap">
+                            <span class="text-[11px] font-bold" :class="hasMissingTargetBranch ? 'text-amber-800' : 'text-slate-600'">
+                                Default Target Branch <span class="text-rose-500">*</span>
+                            </span>
                             <select
                                 v-model="defaultToWarehouseId"
-                                class="px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 bg-white focus:border-indigo-500"
+                                class="px-2.5 py-1.5 rounded-lg text-xs font-semibold transition focus:border-indigo-500"
+                                :class="
+                                    !defaultToWarehouseId && transferItems.length > 0 && hasMissingTargetBranch
+                                        ? 'border-2 border-amber-400 bg-amber-50 text-amber-950 ring-2 ring-amber-200/70'
+                                        : 'border border-slate-200 bg-white text-slate-800'
+                                "
                             >
+                                <option value="">-- Select Target Branch (Mandatory) --</option>
                                 <option v-for="w in destinationWarehouses" :key="w.id" :value="w.id">
-                                    {{ w.name }}
+                                    {{ w.name }} ({{ w.code }})
                                 </option>
                             </select>
                             <button
-                                v-if="transferItems.length > 0"
+                                v-if="transferItems.length > 0 && defaultToWarehouseId"
                                 type="button"
                                 @click="applyDefaultShopToAll"
-                                class="px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 transition"
+                                class="px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 transition"
                             >
-                                Apply to Single-Row Items
+                                Apply to All Rows
                             </button>
                         </div>
-                        <div v-else class="text-xs font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-3 py-1.5 rounded-lg">
-                            Only 1 warehouse exists. Add a Shop in <Link :href="route('warehouses.index')" class="underline font-bold">Branches &amp; Outlets</Link> first.
+                        <div v-else-if="!isBranchToWarehouse && destinationWarehouses.length === 0" class="text-xs font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-3 py-1.5 rounded-lg">
+                            Only 1 warehouse exists. Add a Branch in <Link :href="route('warehouses.index')" class="underline font-bold">Branches &amp; Outlets</Link> first.
                         </div>
                     </div>
 
-                    <!-- Transfer Items & Multi-Shop Split Queue -->
+                    <!-- Transfer Items Queue -->
                     <div class="max-h-[340px] overflow-y-auto space-y-3 pr-1">
                         <div
                             v-for="(item, idx) in transferItems"
                             :key="item.product_id"
                             class="rounded-2xl border p-3.5 transition"
-                            :class="getItemAllocated(item) > getItemAvailable(item) + 1e-9 || hasDuplicateShops(item) ? 'border-rose-300 bg-rose-50/40' : 'border-slate-200 bg-white'"
+                            :class="getItemAllocated(item) > getItemAvailable(item) + 1e-9 || (!isBranchToWarehouse && hasDuplicateShops(item)) ? 'border-rose-300 bg-rose-50/40' : 'border-slate-200 bg-white'"
                         >
                             <!-- Item Header -->
                             <div class="flex flex-wrap items-start justify-between gap-2 pb-2.5 border-b border-slate-100">
@@ -1430,26 +1966,26 @@ const productOptions = computed(() => {
                                         {{ item.name }}<span v-if="item.size_style" class="text-slate-500 font-semibold text-xs"> / {{ item.size_style }}</span>
                                     </div>
                                     <div class="flex flex-wrap items-center gap-2 mt-0.5 text-[11px] font-mono text-slate-400">
-                                        <span v-if="item.sku">SKU: <strong class="text-slate-600">{{ item.sku }}</strong></span>
-                                        <span v-if="item.barcode">&bull; Barcode: <strong class="text-slate-600">{{ item.barcode }}</strong></span>
+                                        <span v-if="item.barcode">Barcode: <strong class="text-slate-700">{{ item.barcode }}</strong></span>
+                                        <span v-if="item.sku">&bull; SKU: <strong class="text-slate-600">{{ item.sku }}</strong></span>
                                     </div>
                                 </div>
 
                                 <div class="flex items-center gap-2 flex-wrap">
                                     <span
-                                        v-if="item.purchased_qty !== null && item.purchased_qty !== undefined"
+                                        v-if="!isBranchToWarehouse && item.remaining_qty !== null && item.remaining_qty !== undefined"
                                         class="px-2 py-0.5 rounded-md text-[11px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 font-mono"
                                     >
-                                        Purchased: {{ item.purchased_qty }}
+                                        Voucher Left: {{ item.remaining_qty }}<span v-if="item.transferred_qty > 0" class="text-indigo-500 font-normal"> / {{ item.purchased_qty }}</span>
                                     </span>
                                     <span class="px-2 py-0.5 rounded-md text-[11px] font-bold bg-slate-100 text-slate-700 border border-slate-200 font-mono">
-                                        In Source: {{ getItemAvailable(item) }}
+                                        {{ isBranchToWarehouse ? 'Branch Stock' : 'In Source' }}: {{ getItemAvailable(item) }}
                                     </span>
                                     <span
                                         class="px-2 py-0.5 rounded-md text-[11px] font-bold font-mono border"
                                         :class="getItemAllocated(item) > getItemAvailable(item) + 1e-9 ? 'bg-rose-100 text-rose-700 border-rose-300' : 'bg-emerald-50 text-emerald-700 border-emerald-200'"
                                     >
-                                        Transferring: {{ getItemAllocated(item) }} | Left: {{ getItemRemaining(item) }}
+                                        {{ isBranchToWarehouse ? 'Returning' : 'Transferring' }}: {{ getItemAllocated(item) }} | Left: {{ getItemRemaining(item) }}
                                     </span>
                                     <button
                                         type="button"
@@ -1464,8 +2000,59 @@ const productOptions = computed(() => {
                                 </div>
                             </div>
 
-                            <!-- Multi-Shop Split Allocations -->
-                            <div class="mt-2.5 space-y-2">
+                            <!-- BRANCH -> MAIN WAREHOUSE: Simple Direct Quantity Row -->
+                            <div v-if="isBranchToWarehouse" class="mt-2.5">
+                                <div class="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 bg-emerald-50/60 px-3 py-2 rounded-xl border border-emerald-200/70">
+                                    <div class="text-xs font-semibold text-emerald-900">
+                                        <span>Add to <strong>{{ targetMainWarehouseObj?.name || 'Main Warehouse' }}</strong></span>
+                                        <span class="ml-2 text-[11px] font-mono text-emerald-700">
+                                            (Main WH: {{ getProductWarehouseStock(item.product_id, branchReturnToWarehouseId) }} &rarr;
+                                            {{ Number((getProductWarehouseStock(item.product_id, branchReturnToWarehouseId) + getItemAllocated(item)).toFixed(4)) }})
+                                        </span>
+                                    </div>
+
+                                    <div class="flex items-center gap-1.5 shrink-0">
+                                        <span class="text-[11px] font-bold uppercase text-slate-500 mr-1">Qty</span>
+                                        <button
+                                            type="button"
+                                            @click="item.allocations[0].quantity = Math.max(0, Number((Number(item.allocations[0].quantity || 0) - 1).toFixed(4)))"
+                                            class="w-7 h-7 rounded-lg bg-white border border-emerald-200 hover:bg-emerald-100 text-slate-700 font-bold text-xs flex items-center justify-center"
+                                        >
+                                            &minus;
+                                        </button>
+                                        <input
+                                            type="number"
+                                            step="any"
+                                            min="0"
+                                            :max="getItemAvailable(item)"
+                                            v-model.number="item.allocations[0].quantity"
+                                            class="w-20 px-2 py-1.5 text-center rounded-lg text-xs font-mono font-extrabold bg-white border border-emerald-300 focus:border-emerald-500"
+                                            placeholder="Qty"
+                                        />
+                                        <button
+                                            type="button"
+                                            @click="item.allocations[0].quantity = Number((Number(item.allocations[0].quantity || 0) + 1).toFixed(4))"
+                                            class="w-7 h-7 rounded-lg bg-white border border-emerald-200 hover:bg-emerald-100 text-slate-700 font-bold text-xs flex items-center justify-center"
+                                        >
+                                            +
+                                        </button>
+                                        <button
+                                            v-if="getItemRemaining(item) > 0"
+                                            type="button"
+                                            @click="item.allocations[0].quantity = getItemAvailable(item)"
+                                            class="px-2 py-1 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-800 text-[10px] font-bold transition"
+                                        >
+                                            All ({{ getItemAvailable(item) }})
+                                        </button>
+                                    </div>
+                                </div>
+                                <div v-if="getItemAllocated(item) > getItemAvailable(item) + 1e-9" class="text-[11px] font-bold text-rose-600 mt-1 text-right">
+                                    Exceeds branch stock by {{ Number((getItemAllocated(item) - getItemAvailable(item)).toFixed(4)) }}!
+                                </div>
+                            </div>
+
+                            <!-- WAREHOUSE -> BRANCH: Multi-Shop Split Allocations -->
+                            <div v-else class="mt-2.5 space-y-2">
                                 <div
                                     v-for="(alloc, aIdx) in item.allocations"
                                     :key="alloc.id"
@@ -1478,9 +2065,14 @@ const productOptions = computed(() => {
                                     <select
                                         v-model="alloc.to_warehouse_id"
                                         required
-                                        class="flex-1 min-w-[160px] px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white border border-slate-200 focus:border-indigo-500"
+                                        class="flex-1 min-w-[160px] px-2.5 py-1.5 rounded-lg text-xs font-semibold focus:border-indigo-500"
+                                        :class="
+                                            !alloc.to_warehouse_id && Number(alloc.quantity || 0) > 0
+                                                ? 'bg-amber-50 border-2 border-amber-400 text-amber-950'
+                                                : 'bg-white border border-slate-200 text-slate-800'
+                                        "
                                     >
-                                        <option value="" disabled>Select Destination Shop / Warehouse</option>
+                                        <option value="">-- Select Target Branch (Required) --</option>
                                         <option v-for="w in destinationWarehouses" :key="w.id" :value="w.id">
                                             {{ w.name }} ({{ w.code }}) — Current: {{ getProductWarehouseStock(item.product_id, w.id) }}
                                         </option>
@@ -1557,10 +2149,21 @@ const productOptions = computed(() => {
                         </div>
 
                         <!-- Empty Queue State -->
-                        <div v-if="transferItems.length === 0" class="text-center py-10 px-4 rounded-2xl border-2 border-dashed border-slate-200 bg-slate-50/50">
-                            <p class="text-sm font-bold text-slate-700">No items added to transfer yet</p>
+                        <div
+                            v-if="transferItems.length === 0"
+                            class="text-center py-10 px-4 rounded-2xl border-2 border-dashed"
+                            :class="isBranchToWarehouse ? 'border-emerald-200 bg-emerald-50/40' : 'border-slate-200 bg-slate-50/50'"
+                        >
+                            <p class="text-sm font-bold text-slate-700">
+                                {{ isBranchToWarehouse ? 'Scan a product Barcode to return to Main Warehouse' : 'No items added to transfer yet' }}
+                            </p>
                             <p class="text-xs text-slate-500 mt-1">
-                                Pick a <strong>Purchase Voucher</strong> above to load purchased items, or <strong>scan/search a Barcode</strong> to add products and split quantities across shops (e.g. 4 pcs to Shop A + 6 pcs to Shop B).
+                                <template v-if="isBranchToWarehouse">
+                                    Select the source <strong>Branch</strong> above, scan or type the <strong>Barcode</strong>, enter <strong>Quantity</strong>, and click <strong>Transfer to Main Warehouse</strong> to add stock directly to Main Warehouse.
+                                </template>
+                                <template v-else>
+                                    Pick a <strong>Purchase Voucher</strong> above to load remaining items, or <strong>scan/search a Barcode</strong> to add products and split quantities across branches.
+                                </template>
                             </p>
                         </div>
                     </div>
@@ -1572,22 +2175,32 @@ const productOptions = computed(() => {
                             <input
                                 type="text"
                                 v-model="transferReason"
-                                placeholder="e.g. Shop dispatch from PV-2026-0005..."
+                                :placeholder="isBranchToWarehouse ? 'e.g. Unsold / damaged return to Main Warehouse...' : 'e.g. Shop dispatch from PV-2026-0005...'"
                                 class="w-full px-3 py-2 rounded-xl text-xs border border-slate-200 focus:border-indigo-500"
                             />
                         </div>
 
                         <div class="md:col-span-6 flex flex-col justify-end">
-                            <div v-if="transferDestinationSummary.shops.length > 0" class="bg-indigo-50/70 border border-indigo-200/70 rounded-xl px-3 py-2">
-                                <div class="text-[10px] font-extrabold uppercase tracking-wider text-indigo-500 mb-1">Transfer Distribution Summary</div>
+                            <div
+                                v-if="transferDestinationSummary.shops.length > 0"
+                                class="rounded-xl px-3 py-2 border"
+                                :class="isBranchToWarehouse ? 'bg-emerald-50/70 border-emerald-200' : 'bg-indigo-50/70 border-indigo-200/70'"
+                            >
+                                <div
+                                    class="text-[10px] font-extrabold uppercase tracking-wider mb-1"
+                                    :class="isBranchToWarehouse ? 'text-emerald-700' : 'text-indigo-500'"
+                                >
+                                    {{ isBranchToWarehouse ? 'Stock Adding to Main Warehouse' : 'Transfer Distribution Summary' }}
+                                </div>
                                 <div class="flex flex-wrap gap-1.5">
                                     <span
                                         v-for="s in transferDestinationSummary.shops"
                                         :key="s.id"
-                                        class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-indigo-200 text-[11px] font-bold text-slate-800"
+                                        class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border text-[11px] font-bold text-slate-800"
+                                        :class="isBranchToWarehouse ? 'border-emerald-200' : 'border-indigo-200'"
                                     >
                                         <span>&rarr; {{ s.name }}:</span>
-                                        <span class="font-mono text-indigo-700">{{ s.quantity }}</span>
+                                        <span class="font-mono" :class="isBranchToWarehouse ? 'text-emerald-700' : 'text-indigo-700'">+{{ s.quantity }}</span>
                                     </span>
                                 </div>
                             </div>
@@ -1601,8 +2214,14 @@ const productOptions = computed(() => {
 
                     <!-- Footer Actions -->
                     <div class="flex items-center justify-between gap-2.5 pt-3 border-t border-slate-100">
-                        <span class="text-[11px] text-slate-400">
-                            All split transfers post atomically to the Inventory Audit Ledger.
+                        <span class="text-[11px] text-slate-500">
+                            {{
+                                isBranchToWarehouse
+                                    ? 'Submits a Return Invoice to Pending Approval — Main Warehouse stock updates after approval.'
+                                    : transferDestinationSummary.shops.length > 0
+                                    ? `Submits ${transferDestinationSummary.shops.length} Transfer Invoice${transferDestinationSummary.shops.length > 1 ? 's' : ''} to Pending Approval — branch stock updates after approval.`
+                                    : 'Submitted transfers wait in Stock Transfer Pending Approval before stock is moved.'
+                            }}
                         </span>
                         <div class="flex items-center gap-2.5">
                             <button
@@ -1615,17 +2234,138 @@ const productOptions = computed(() => {
                             <button
                                 type="submit"
                                 :disabled="isSubmittingTransfer || transferItems.length === 0 || Boolean(transferValidationError)"
-                                class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm shadow-indigo-600/30 transition disabled:opacity-50"
+                                class="px-4 py-2 rounded-xl text-white text-xs font-bold shadow-sm transition disabled:opacity-50"
+                                :class="isBranchToWarehouse ? 'bg-emerald-600 hover:bg-emerald-700 shadow-emerald-600/30' : 'bg-indigo-600 hover:bg-indigo-700 shadow-indigo-600/30'"
                             >
-                                <span v-if="isSubmittingTransfer">Transferring...</span>
-                                <span v-else-if="transferDestinationSummary.totalUnits > 0">
-                                    Execute Transfer ({{ transferDestinationSummary.totalUnits }} pcs &rarr; {{ transferDestinationSummary.shops.length }} shop{{ transferDestinationSummary.shops.length > 1 ? 's' : '' }})
+                                <span v-if="isSubmittingTransfer">Submitting for Approval...</span>
+                                <span v-else-if="isBranchToWarehouse && transferDestinationSummary.totalUnits > 0">
+                                    Submit Return for Approval (+{{ transferDestinationSummary.totalUnits }} pcs)
                                 </span>
-                                <span v-else>Execute Transfer</span>
+                                <span v-else-if="isBranchToWarehouse">Submit Return for Approval</span>
+                                <span v-else-if="transferDestinationSummary.totalUnits > 0">
+                                    Submit for Approval ({{ transferDestinationSummary.totalUnits }} pcs &rarr; {{ transferDestinationSummary.shops.length }} branch{{ transferDestinationSummary.shops.length > 1 ? 'es' : '' }})
+                                </span>
+                                <span v-else>Submit for Approval</span>
                             </button>
                         </div>
                     </div>
                 </form>
+            </div>
+        </Modal>
+
+        <!-- Stock Dispatch Invoice Preview & Print Modal -->
+        <Modal :show="isInvoiceModalOpen" @close="isInvoiceModalOpen = false" max-width="4xl">
+            <div v-if="previewInvoice" class="p-5 sm:p-6">
+                <div class="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-200 mb-5">
+                    <div class="flex items-center gap-2.5">
+                        <span
+                            class="px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase tracking-wider text-white"
+                            :class="previewInvoice.direction === 'branch_to_warehouse' ? 'bg-emerald-600' : 'bg-indigo-600'"
+                        >
+                            {{ previewInvoice.direction === 'branch_to_warehouse' ? 'Branch Return Invoice' : 'Stock Dispatch Invoice' }}
+                        </span>
+                        <span class="font-mono text-base font-black text-slate-900">{{ previewInvoice.invoice_no }}</span>
+                    </div>
+                    <div class="flex items-center gap-2">
+                        <a
+                            :href="getInvoicePrintUrl(previewInvoice, true)"
+                            target="_blank"
+                            rel="noopener"
+                            class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-white text-xs font-bold shadow-xs transition"
+                            :class="previewInvoice.direction === 'branch_to_warehouse' ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-indigo-600 hover:bg-indigo-700'"
+                        >
+                            <span>Print Invoice</span>
+                        </a>
+                        <button
+                            type="button"
+                            @click="isInvoiceModalOpen = false"
+                            class="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition"
+                        >
+                            Close
+                        </button>
+                    </div>
+                </div>
+
+                <div class="space-y-4">
+                    <div class="flex flex-wrap items-start justify-between gap-4">
+                        <div>
+                            <h3 class="text-lg font-black text-slate-900">{{ company?.name || 'My Shop' }}</h3>
+                            <p v-if="company?.address" class="text-xs text-slate-500 mt-0.5">{{ company.address }}</p>
+                        </div>
+                        <div class="text-left sm:text-right text-xs text-slate-600 space-y-0.5">
+                            <div>Date: <strong class="text-slate-900">{{ formatDate(previewInvoice.created_at) }}</strong></div>
+                            <div v-if="previewInvoice.voucher_no" class="text-indigo-700 font-bold">
+                                Source Purchase Voucher: {{ previewInvoice.voucher_no }}
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div class="rounded-xl border border-slate-200 bg-slate-50/80 p-3">
+                            <div class="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">Dispatched From</div>
+                            <div class="text-sm font-extrabold text-slate-900 mt-0.5">{{ previewInvoice.from_warehouse?.name || 'Source' }}</div>
+                        </div>
+                        <div
+                            class="rounded-xl border p-3"
+                            :class="previewInvoice.direction === 'branch_to_warehouse' ? 'border-emerald-200 bg-emerald-50/50' : 'border-indigo-200 bg-indigo-50/50'"
+                        >
+                            <div
+                                class="text-[10px] font-extrabold uppercase tracking-wider"
+                                :class="previewInvoice.direction === 'branch_to_warehouse' ? 'text-emerald-700' : 'text-indigo-600'"
+                            >
+                                Delivered To
+                            </div>
+                            <div class="text-sm font-extrabold text-slate-900 mt-0.5">{{ previewInvoice.to_warehouse?.name || 'Destination' }}</div>
+                        </div>
+                    </div>
+
+                    <div class="overflow-x-auto rounded-xl border border-slate-200">
+                        <table class="w-full text-left text-xs min-w-[600px]">
+                            <thead>
+                                <tr class="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase text-[10px] font-bold">
+                                    <th class="py-2 px-3 text-center w-10">#</th>
+                                    <th class="py-2 px-3">Item / Size SL / Style</th>
+                                    <th class="py-2 px-3 text-center">Qty</th>
+                                    <th class="py-2 px-3 text-right">Cost Rate</th>
+                                    <th class="py-2 px-3 text-right">Sale Rate</th>
+                                    <th class="py-2 px-3 text-right">Cost Total</th>
+                                    <th class="py-2 px-3 text-right">Retail Value</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-slate-100">
+                                <tr v-for="(it, idx) in previewInvoice.items" :key="`${it.product_id}-${idx}`">
+                                    <td class="py-2 px-3 text-center text-slate-400 font-mono">{{ idx + 1 }}</td>
+                                    <td class="py-2 px-3">
+                                        <div class="font-bold text-slate-900">
+                                            {{ it.name }}<span v-if="it.size_style" class="text-slate-500 font-normal"> / {{ it.size_style }}</span>
+                                        </div>
+                                        <div class="text-[10px] font-mono text-slate-400">
+                                            <span v-if="it.barcode">Barcode: {{ it.barcode }}</span>
+                                            <span v-if="it.barcode && it.sku"> &bull; </span>
+                                            <span v-if="it.sku">SKU: {{ it.sku }}</span>
+                                        </div>
+                                    </td>
+                                    <td class="py-2 px-3 text-center font-mono font-extrabold text-slate-900">{{ it.quantity }}</td>
+                                    <td class="py-2 px-3 text-right font-mono text-slate-600">{{ formatMoney(it.unit_cost) }}</td>
+                                    <td class="py-2 px-3 text-right font-mono text-slate-600">{{ formatMoney(it.unit_price) }}</td>
+                                    <td class="py-2 px-3 text-right font-mono font-bold text-slate-900">{{ formatMoney(it.total_cost) }}</td>
+                                    <td class="py-2 px-3 text-right font-mono font-bold text-indigo-700">{{ formatMoney(it.total_retail) }}</td>
+                                </tr>
+                            </tbody>
+                            <tfoot>
+                                <tr class="bg-slate-50 border-t-2 border-slate-200 font-extrabold text-slate-900">
+                                    <td colspan="2" class="py-2 px-3 text-right">
+                                        TOTAL ({{ previewInvoice.total_items || (previewInvoice.items || []).length }} Item(s))
+                                    </td>
+                                    <td class="py-2 px-3 text-center font-mono">{{ previewInvoice.total_quantity }}</td>
+                                    <td colspan="2"></td>
+                                    <td class="py-2 px-3 text-right font-mono">{{ formatMoney(previewInvoice.total_cost_value) }}</td>
+                                    <td class="py-2 px-3 text-right font-mono text-indigo-700">{{ formatMoney(previewInvoice.total_retail_value) }}</td>
+                                </tr>
+                            </tfoot>
+                        </table>
+                    </div>
+                </div>
             </div>
         </Modal>
 

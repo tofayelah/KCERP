@@ -264,6 +264,128 @@ export function createInventoryAndCatalogRouter(store, inertia) {
         return inertiaRedirect(req, res, '/warehouses', { success: 'Warehouse removed.' });
     });
 
+    // Helper: Approved PV vouchers that still have untransferred remaining stock
+    function buildPendingTransferPvVouchers(teamId, teamWarehouses) {
+        const teamMovements = store.forTeam(store.stockMovements, teamId);
+        const transferOutMovements = teamMovements.filter(
+            (m) => m.type === 'transfer_out' || (m.type === 'out' && m.reference_type === 'transfer')
+        );
+
+        const escapeRegex = (s) => String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+        return store
+            .forTeam(store.purchaseOrders, teamId)
+            .filter((po) => {
+                if (!isPurchaseCommitted(po)) return false;
+                const code = String(po.voucher_no || po.order_number || '').trim().toUpperCase();
+                return code.startsWith('PV-');
+            })
+            .slice()
+            .sort((a, b) => Number(b.id || 0) - Number(a.id || 0))
+            .map((po) => {
+                const supplier = store.getSupplier(po.supplier_id, teamId);
+                const poWarehouseId = po.warehouse_id || teamWarehouses[0]?.id || null;
+                const warehouse = store.getWarehouse(poWarehouseId, teamId);
+                const voucherCode = String(po.voucher_no || po.order_number || '').trim();
+                const upperCode = voucherCode.toUpperCase();
+                const reasonBoundaryRegex = new RegExp(`(^|[^A-Z0-9-])${escapeRegex(upperCode)}($|[^A-Z0-9-])`, 'i');
+
+                // Sum already transferred-out quantities + pending-approval transfer quantities for this PV voucher
+                const transferredByProduct = new Map();
+                for (const m of transferOutMovements) {
+                    const mVoucher = String(m.voucher_no || '').trim().toUpperCase();
+                    const matchesVoucher = mVoucher
+                        ? mVoucher === upperCode
+                        : reasonBoundaryRegex.test(String(m.reason || ''));
+                    if (!matchesVoucher) continue;
+                    const pid = Number(m.product_id);
+                    const movedQty = Math.abs(Number(m.quantity_change ?? m.quantity ?? 0));
+                    if (pid > 0 && movedQty > 0) {
+                        transferredByProduct.set(pid, Number(((transferredByProduct.get(pid) || 0) + movedQty).toFixed(4)));
+                    }
+                }
+                for (const inv of store.forTeam(store.stockTransferInvoices, teamId)) {
+                    if (String(inv.status || '').toLowerCase() !== 'pending_approval') continue;
+                    const invVoucher = String(inv.voucher_no || '').trim().toUpperCase();
+                    if (!invVoucher || invVoucher !== upperCode) continue;
+                    for (const it of inv.items || []) {
+                        const pid = Number(it.product_id);
+                        const qty = Number(it.quantity || 0);
+                        if (pid > 0 && qty > 0) {
+                            transferredByProduct.set(pid, Number(((transferredByProduct.get(pid) || 0) + qty).toFixed(4)));
+                        }
+                    }
+                }
+
+                // Aggregate voucher items by product_id
+                const byProduct = new Map();
+                for (const it of po.items || []) {
+                    const rawProd = store.getProduct(it.product_id, teamId);
+                    if (!rawProd) continue;
+                    const prod = store.hydrateProduct(rawProd);
+                    const qty = Number(it.received_quantity || it.quantity || 0);
+                    if (qty <= 0) continue;
+                    const existing = byProduct.get(prod.id);
+                    if (existing) {
+                        existing.purchased_qty = Number((existing.purchased_qty + qty).toFixed(4));
+                    } else {
+                        byProduct.set(prod.id, {
+                            product_id: prod.id,
+                            name: prod.name,
+                            size_style: prod.size_style || '',
+                            sku: prod.sku || '',
+                            barcode: prod.barcode || '',
+                            alternate_barcode: prod.alternate_barcode || '',
+                            purchased_qty: qty,
+                            unit_cost: Number(it.unit_cost ?? prod.cost_price ?? 0),
+                        });
+                    }
+                }
+
+                let purchasedTotalQty = 0;
+                const remainingItems = [];
+                for (const item of byProduct.values()) {
+                    purchasedTotalQty = Number((purchasedTotalQty + item.purchased_qty).toFixed(4));
+                    const transferredQty = Number(transferredByProduct.get(item.product_id) || 0);
+                    const voucherRemaining = Math.max(0, Number((item.purchased_qty - transferredQty).toFixed(4)));
+                    const onHandSource = poWarehouseId ? store.getProductStock(item.product_id, poWarehouseId, teamId) : 0;
+                    const pendingReserved = poWarehouseId
+                        ? store.getPendingOutboundTransferQty(item.product_id, poWarehouseId, teamId)
+                        : 0;
+                    const availableSourceStock = Math.max(0, Number((onHandSource - pendingReserved).toFixed(4)));
+                    const effectiveRemaining = Number(Math.min(voucherRemaining, availableSourceStock).toFixed(4));
+
+                    if (effectiveRemaining > 1e-9) {
+                        remainingItems.push({
+                            ...item,
+                            transferred_qty: Number(Math.min(item.purchased_qty, item.purchased_qty - effectiveRemaining).toFixed(4)),
+                            remaining_qty: effectiveRemaining,
+                        });
+                    }
+                }
+
+                const remainingTotalQty = remainingItems.reduce((s, it) => Number((s + Number(it.remaining_qty || 0)).toFixed(4)), 0);
+                const transferredTotalQty = Number(Math.max(0, purchasedTotalQty - remainingTotalQty).toFixed(4));
+
+                return {
+                    id: po.id,
+                    voucher_no: voucherCode,
+                    order_number: po.order_number || voucherCode,
+                    supplier_invoice_no: po.supplier_invoice_no || '',
+                    order_date: po.invoice_date || po.order_date || po.created_at || '',
+                    supplier_name: supplier?.name || 'Supplier',
+                    warehouse_id: poWarehouseId,
+                    warehouse_name: warehouse?.name || 'Main Warehouse',
+                    total_qty: remainingTotalQty,
+                    purchased_total_qty: purchasedTotalQty,
+                    transferred_total_qty: transferredTotalQty,
+                    is_partially_transferred: transferredTotalQty > 1e-9 && remainingTotalQty > 1e-9,
+                    items: remainingItems,
+                };
+            })
+            .filter((v) => v.items.length > 0 && v.total_qty > 1e-9);
+    }
+
     // Inventory
     router.get('/inventory', (req, res) => {
         const teamId = getTeamId(req);
@@ -316,56 +438,12 @@ export function createInventoryAndCatalogRouter(store, inertia) {
 
         const movements = [...teamStockMovements].reverse().map(store.hydrateStockMovement);
 
-        const isApprovedPvVoucher = (po) => {
-            if (!isPurchaseCommitted(po)) return false;
-            const code = String(po.voucher_no || po.order_number || '').trim().toUpperCase();
-            return code.startsWith('PV-');
-        };
-
-        const buildPurchaseVouchers = (tId, whList) =>
-            store
-                .forTeam(store.purchaseOrders, tId)
-                .filter(isApprovedPvVoucher)
-                .slice()
-                .sort((a, b) => Number(b.id || 0) - Number(a.id || 0))
-                .map((po) => {
-                    const supplier = store.getSupplier(po.supplier_id, tId);
-                    const warehouse = store.getWarehouse(po.warehouse_id, tId);
-                    const items = (po.items || [])
-                        .map((it) => {
-                            const rawProd = store.getProduct(it.product_id, tId);
-                            if (!rawProd) return null;
-                            const prod = store.hydrateProduct(rawProd);
-                            const qty = Number(it.received_quantity || it.quantity || 0);
-                            return {
-                                product_id: prod.id,
-                                name: prod.name,
-                                size_style: prod.size_style || '',
-                                sku: prod.sku || '',
-                                barcode: prod.barcode || '',
-                                alternate_barcode: prod.alternate_barcode || '',
-                                purchased_qty: qty,
-                                unit_cost: Number(it.unit_cost ?? prod.cost_price ?? 0),
-                            };
-                        })
-                        .filter(Boolean);
-                    const totalQty = items.reduce((s, it) => s + Number(it.purchased_qty || 0), 0);
-                    return {
-                        id: po.id,
-                        voucher_no: po.voucher_no || po.order_number,
-                        order_number: po.order_number || po.voucher_no,
-                        supplier_invoice_no: po.supplier_invoice_no || '',
-                        order_date: po.invoice_date || po.order_date || po.created_at || '',
-                        supplier_name: supplier?.name || 'Supplier',
-                        warehouse_id: po.warehouse_id || whList[0]?.id || null,
-                        warehouse_name: warehouse?.name || 'Main Warehouse',
-                        total_qty: totalQty,
-                        items,
-                    };
-                })
-                .filter((v) => v.items.length > 0);
-
-        const purchaseVouchers = buildPurchaseVouchers(teamId, teamWarehouses);
+        const purchaseVouchers = buildPendingTransferPvVouchers(teamId, teamWarehouses);
+        const team = store.teams.find((t) => Number(t.id) === Number(teamId)) || null;
+        const recentTransferInvoices = [...store.forTeam(store.stockTransferInvoices, teamId)]
+            .reverse()
+            .slice(0, 50)
+            .map(store.hydrateStockTransferInvoice);
 
         return renderInertia(req, res, 'Inventory/Index', {
             metrics: {
@@ -383,6 +461,15 @@ export function createInventoryAndCatalogRouter(store, inertia) {
             categories: teamCategories,
             productsList: teamProducts.map(store.hydrateProduct),
             purchaseVouchers,
+            transferInvoices: recentTransferInvoices,
+            company: {
+                name: team?.name || 'My Shop',
+                currency_symbol: team?.currency_symbol || '৳',
+                address: team?.address || '',
+                phone: team?.phone || '',
+                email: team?.email || '',
+            },
+            printToken: createBarcodePrintToken(req.currentUser?.id, teamId),
             filters: {
                 tab: req.query.tab || 'stock',
                 search: req.query.search || '',
@@ -398,55 +485,40 @@ export function createInventoryAndCatalogRouter(store, inertia) {
         const search = String(req.query.search || '').trim().toLowerCase();
         const whId = req.query.warehouse_id ? Number(req.query.warehouse_id) : null;
 
+        const team = store.teams.find((t) => Number(t.id) === Number(teamId)) || null;
         const teamWarehouses = store.forTeam(store.warehouses, teamId);
         const teamProducts = store.forTeam(store.products, teamId);
         const teamStockMovements = store.forTeam(store.stockMovements, teamId);
 
-        const purchaseVouchers = store
-            .forTeam(store.purchaseOrders, teamId)
-            .filter((po) => {
-                if (!isPurchaseCommitted(po)) return false;
-                const code = String(po.voucher_no || po.order_number || '').trim().toUpperCase();
-                return code.startsWith('PV-');
-            })
-            .slice()
-            .sort((a, b) => Number(b.id || 0) - Number(a.id || 0))
-            .map((po) => {
-                const supplier = store.getSupplier(po.supplier_id, teamId);
-                const warehouse = store.getWarehouse(po.warehouse_id, teamId);
-                const items = (po.items || [])
-                    .map((it) => {
-                        const rawProd = store.getProduct(it.product_id, teamId);
-                        if (!rawProd) return null;
-                        const prod = store.hydrateProduct(rawProd);
-                        const qty = Number(it.received_quantity || it.quantity || 0);
-                        return {
-                            product_id: prod.id,
-                            name: prod.name,
-                            size_style: prod.size_style || '',
-                            sku: prod.sku || '',
-                            barcode: prod.barcode || '',
-                            alternate_barcode: prod.alternate_barcode || '',
-                            purchased_qty: qty,
-                            unit_cost: Number(it.unit_cost ?? prod.cost_price ?? 0),
-                        };
-                    })
-                    .filter(Boolean);
-                const totalQty = items.reduce((s, it) => s + Number(it.purchased_qty || 0), 0);
-                return {
-                    id: po.id,
-                    voucher_no: po.voucher_no || po.order_number,
-                    order_number: po.order_number || po.voucher_no,
-                    supplier_invoice_no: po.supplier_invoice_no || '',
-                    order_date: po.invoice_date || po.order_date || po.created_at || '',
-                    supplier_name: supplier?.name || 'Supplier',
-                    warehouse_id: po.warehouse_id || teamWarehouses[0]?.id || null,
-                    warehouse_name: warehouse?.name || 'Main Warehouse',
-                    total_qty: totalQty,
-                    items,
-                };
-            })
-            .filter((v) => v.items.length > 0);
+        const purchaseVouchers = buildPendingTransferPvVouchers(teamId, teamWarehouses);
+
+        const allTransferInvoices = [...store.forTeam(store.stockTransferInvoices, teamId)]
+            .reverse()
+            .map(store.hydrateStockTransferInvoice);
+
+        const filteredInvoices = allTransferInvoices.filter((inv) => {
+            if (whId && Number(inv.from_warehouse_id) !== whId && Number(inv.to_warehouse_id) !== whId) {
+                return false;
+            }
+            if (search) {
+                const haystack = [
+                    inv.invoice_no,
+                    inv.voucher_no,
+                    inv.from_warehouse?.name,
+                    inv.from_warehouse?.code,
+                    inv.to_warehouse?.name,
+                    inv.to_warehouse?.code,
+                    inv.notes,
+                    inv.creator?.name,
+                    ...(inv.items || []).map((it) => `${it.name} ${it.size_style || ''} ${it.sku || ''} ${it.barcode || ''}`),
+                ]
+                    .filter(Boolean)
+                    .join(' ')
+                    .toLowerCase();
+                if (!haystack.includes(search)) return false;
+            }
+            return true;
+        });
 
         const allTransferMovements = [...teamStockMovements]
             .filter(
@@ -463,6 +535,8 @@ export function createInventoryAndCatalogRouter(store, inertia) {
             if (whId && Number(m.warehouse_id) !== whId) return false;
             if (search) {
                 const haystack = [
+                    m.transfer_invoice_no,
+                    m.voucher_no,
                     m.product?.name,
                     m.product?.size_style,
                     m.product?.sku,
@@ -487,12 +561,27 @@ export function createInventoryAndCatalogRouter(store, inertia) {
             (m) => m.type === 'transfer_in' || (m.type === 'in' && m.reference_type === 'transfer')
         ).length;
 
+        const pendingApprovalsCount = allTransferInvoices.filter(
+            (inv) => String(inv.normalized_status || inv.status || '').toLowerCase() === 'pending_approval'
+        ).length;
+
         return renderInertia(req, res, 'Inventory/Transfers', {
             warehouses: teamWarehouses,
             productsList: teamProducts.map(store.hydrateProduct),
             purchaseVouchers,
+            transferInvoices: filteredInvoices,
             transferHistory: store.paginate(filteredTransfers, req.query.page, 15, '/inventory/transfers', req.query),
+            company: {
+                name: team?.name || 'My Shop',
+                currency_symbol: team?.currency_symbol || '৳',
+                address: team?.address || '',
+                phone: team?.phone || '',
+                email: team?.email || '',
+            },
+            printToken: createBarcodePrintToken(req.currentUser?.id, teamId),
             metrics: {
+                total_invoices: allTransferInvoices.length,
+                pending_approvals: pendingApprovalsCount,
                 total_transfers: totalTransferEvents,
                 total_units_transferred: totalUnitsTransferred,
                 warehouses_count: teamWarehouses.length,
@@ -503,6 +592,734 @@ export function createInventoryAndCatalogRouter(store, inertia) {
                 warehouse_id: req.query.warehouse_id || '',
             },
         });
+    });
+
+    function buildTransferApprovalDataset(teamId, query = {}) {
+        const tabRaw = String(query.tab || 'pending_approval').trim().toLowerCase();
+        const activeTab = ['pending_approval', 'approved', 'rejected', 'all'].includes(tabRaw)
+            ? tabRaw
+            : 'pending_approval';
+        const directionFilter = String(query.direction || '').trim().toLowerCase();
+        const fromWhId = query.from_warehouse_id ? Number(query.from_warehouse_id) : null;
+        const toWhId = query.to_warehouse_id ? Number(query.to_warehouse_id) : null;
+        const dateFrom = String(query.date_from || '').trim();
+        const dateTo = String(query.date_to || '').trim();
+        const search = String(query.search || '').trim().toLowerCase();
+
+        const allInvoices = [...store.forTeam(store.stockTransferInvoices, teamId)]
+            .reverse()
+            .map(store.hydrateStockTransferInvoice);
+
+        const counts = {
+            pending_approval: 0,
+            approved: 0,
+            rejected: 0,
+            all: allInvoices.length,
+        };
+
+        const metrics = {
+            pending_count: 0,
+            pending_units: 0,
+            pending_cost_value: 0,
+            pending_retail_value: 0,
+            approved_count: 0,
+            approved_units: 0,
+            approved_cost_value: 0,
+            approved_retail_value: 0,
+            rejected_count: 0,
+            rejected_units: 0,
+            total_invoices: allInvoices.length,
+        };
+
+        for (const inv of allInvoices) {
+            const st = inv.normalized_status || 'approved';
+            const qty = Number(inv.total_quantity || 0);
+            const cost = Number(inv.total_cost_value || 0);
+            const retail = Number(inv.total_retail_value || 0);
+            if (st === 'pending_approval') {
+                counts.pending_approval += 1;
+                metrics.pending_count += 1;
+                metrics.pending_units = Number((metrics.pending_units + qty).toFixed(4));
+                metrics.pending_cost_value = Number((metrics.pending_cost_value + cost).toFixed(2));
+                metrics.pending_retail_value = Number((metrics.pending_retail_value + retail).toFixed(2));
+            } else if (st === 'rejected') {
+                counts.rejected += 1;
+                metrics.rejected_count += 1;
+                metrics.rejected_units = Number((metrics.rejected_units + qty).toFixed(4));
+            } else {
+                counts.approved += 1;
+                metrics.approved_count += 1;
+                metrics.approved_units = Number((metrics.approved_units + qty).toFixed(4));
+                metrics.approved_cost_value = Number((metrics.approved_cost_value + cost).toFixed(2));
+                metrics.approved_retail_value = Number((metrics.approved_retail_value + retail).toFixed(2));
+            }
+        }
+
+        const filteredInvoices = allInvoices.filter((inv) => {
+            const st = inv.normalized_status || 'approved';
+            if (activeTab !== 'all' && st !== activeTab) return false;
+            if (directionFilter && inv.direction !== directionFilter) return false;
+            if (fromWhId && Number(inv.from_warehouse_id) !== fromWhId) return false;
+            if (toWhId && Number(inv.to_warehouse_id) !== toWhId) return false;
+            if (dateFrom || dateTo) {
+                const invDateStr = inv.created_at ? String(inv.created_at).slice(0, 10) : '';
+                if (dateFrom && invDateStr < dateFrom) return false;
+                if (dateTo && invDateStr > dateTo) return false;
+            }
+            if (search) {
+                const haystack = [
+                    inv.invoice_no,
+                    inv.voucher_no,
+                    inv.from_warehouse?.name,
+                    inv.from_warehouse?.code,
+                    inv.to_warehouse?.name,
+                    inv.to_warehouse?.code,
+                    inv.notes,
+                    inv.rejection_reason,
+                    inv.creator?.name,
+                    inv.approver?.name,
+                    inv.rejecter?.name,
+                    ...(inv.items || []).map((it) => `${it.name} ${it.size_style || ''} ${it.sku || ''} ${it.barcode || ''}`),
+                ]
+                    .filter(Boolean)
+                    .join(' ')
+                    .toLowerCase();
+                if (!haystack.includes(search)) return false;
+            }
+            return true;
+        });
+
+        const branchMap = new Map();
+        let filteredUnits = 0;
+        let filteredItems = 0;
+        let filteredCost = 0;
+        let filteredRetail = 0;
+
+        for (const inv of filteredInvoices) {
+            const qty = Number(inv.total_quantity || 0);
+            const itemsCount = Number(inv.total_items || (inv.items || []).length || 0);
+            const cost = Number(inv.total_cost_value || 0);
+            const retail = Number(inv.total_retail_value || 0);
+            const st = inv.normalized_status || 'approved';
+
+            filteredUnits = Number((filteredUnits + qty).toFixed(4));
+            filteredItems += itemsCount;
+            filteredCost = Number((filteredCost + cost).toFixed(2));
+            filteredRetail = Number((filteredRetail + retail).toFixed(2));
+
+            const destKey = Number(inv.to_warehouse_id || 0);
+            if (!branchMap.has(destKey)) {
+                branchMap.set(destKey, {
+                    warehouse_id: destKey,
+                    warehouse_name: inv.to_warehouse?.name || 'Destination Branch',
+                    warehouse_code: inv.to_warehouse?.code || '',
+                    invoices_count: 0,
+                    pending_count: 0,
+                    approved_count: 0,
+                    rejected_count: 0,
+                    total_units: 0,
+                    total_cost_value: 0,
+                    total_retail_value: 0,
+                });
+            }
+            const b = branchMap.get(destKey);
+            b.invoices_count += 1;
+            if (st === 'pending_approval') b.pending_count += 1;
+            else if (st === 'rejected') b.rejected_count += 1;
+            else b.approved_count += 1;
+            b.total_units = Number((b.total_units + qty).toFixed(4));
+            b.total_cost_value = Number((b.total_cost_value + cost).toFixed(2));
+            b.total_retail_value = Number((b.total_retail_value + retail).toFixed(2));
+        }
+
+        const branchBreakdown = [...branchMap.values()].sort((a, b) => b.total_units - a.total_units);
+
+        return {
+            activeTab,
+            counts,
+            metrics,
+            filteredInvoices,
+            branchBreakdown,
+            filteredTotals: {
+                invoices_count: filteredInvoices.length,
+                total_items: filteredItems,
+                total_units: filteredUnits,
+                total_cost_value: filteredCost,
+                total_retail_value: filteredRetail,
+            },
+            filters: {
+                tab: activeTab,
+                direction: directionFilter,
+                from_warehouse_id: fromWhId ? String(fromWhId) : '',
+                to_warehouse_id: toWhId ? String(toWhId) : '',
+                date_from: dateFrom,
+                date_to: dateTo,
+                search: String(query.search || '').trim(),
+            },
+        };
+    }
+
+    router.get('/inventory/transfers/pending-approvals', (req, res) => {
+        const teamId = getTeamId(req);
+        if (!teamId) return res.redirect('/admin');
+        const team = store.teams.find((t) => Number(t.id) === Number(teamId)) || null;
+        const teamWarehouses = store.forTeam(store.warehouses, teamId);
+        const dataset = buildTransferApprovalDataset(teamId, req.query);
+
+        return renderInertia(req, res, 'Inventory/TransferApprovals', {
+            invoices: store.paginate(
+                dataset.filteredInvoices,
+                req.query.page,
+                15,
+                '/inventory/transfers/pending-approvals',
+                req.query
+            ),
+            warehouses: teamWarehouses,
+            counts: dataset.counts,
+            metrics: dataset.metrics,
+            branchBreakdown: dataset.branchBreakdown,
+            filteredTotals: dataset.filteredTotals,
+            filters: dataset.filters,
+            company: {
+                name: team?.name || 'My Shop',
+                currency_symbol: team?.currency_symbol || '৳',
+                address: team?.address || '',
+                phone: team?.phone || '',
+                email: team?.email || '',
+            },
+            printToken: createBarcodePrintToken(req.currentUser?.id, teamId),
+        });
+    });
+
+    router.post('/inventory/transfers/invoices/:invoice/approve', (req, res) => {
+        const teamId = getTeamId(req);
+        const redirectTarget = req.body.redirect_to || '/inventory/transfers/pending-approvals';
+        try {
+            const approved = store.approveStockTransferInvoice(req.params.invoice, {
+                userId: req.currentUser?.id || 2,
+                teamId,
+            });
+            return inertiaRedirect(req, res, redirectTarget, {
+                success: `Approved ${approved.invoice_no} — ${approved.total_quantity} unit(s) deducted from ${approved.from_warehouse?.name || 'Source'} and added to ${approved.to_warehouse?.name || 'Destination'} stock.`,
+            });
+        } catch (err) {
+            return inertiaRedirect(req, res, redirectTarget, { error: err.message });
+        }
+    });
+
+    router.post('/inventory/transfers/invoices/:invoice/reject', (req, res) => {
+        const teamId = getTeamId(req);
+        const redirectTarget = req.body.redirect_to || '/inventory/transfers/pending-approvals';
+        try {
+            const rejected = store.rejectStockTransferInvoice(req.params.invoice, {
+                reason: req.body.reason || '',
+                userId: req.currentUser?.id || 2,
+                teamId,
+            });
+            return inertiaRedirect(req, res, redirectTarget, {
+                warning: `Rejected ${rejected.invoice_no} — no stock was moved or added.`,
+            });
+        } catch (err) {
+            return inertiaRedirect(req, res, redirectTarget, { error: err.message });
+        }
+    });
+
+    router.get('/inventory/transfers/reports/print', (req, res) => {
+        let resolvedUser = req.currentUser || null;
+        let resolvedTeam = req.currentTeam || null;
+
+        if (req.query.pt) {
+            const verified = verifyBarcodePrintToken(req.query.pt, store);
+            if (verified) {
+                resolvedUser = verified.user;
+                resolvedTeam = verified.team;
+            }
+        }
+
+        const teamId = resolvedTeam?.id ? Number(resolvedTeam.id) : getTeamId(req);
+        if (!teamId) {
+            return res.status(401).send('Unauthorized report request.');
+        }
+
+        const team = resolvedTeam || store.teams.find((t) => Number(t.id) === Number(teamId)) || null;
+        const dataset = buildTransferApprovalDataset(teamId, req.query);
+        const sym = escapeStickerHtml(team?.currency_symbol || '৳');
+        const fmtNum = (n) =>
+            Number(n || 0).toLocaleString('en-US', {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+            });
+        const fmtDate = (iso) =>
+            iso
+                ? new Date(iso).toLocaleString('en-GB', {
+                      day: '2-digit',
+                      month: 'short',
+                      year: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                  })
+                : '—';
+
+        const statusLabelMap = {
+            pending_approval: 'Pending Approval',
+            approved: 'Approved & Stocked',
+            rejected: 'Rejected (No Stock Added)',
+            all: 'All Transfer Statuses',
+        };
+
+        const activeFilterParts = [
+            `Status: ${statusLabelMap[dataset.activeTab] || 'All'}`,
+            dataset.filters.direction === 'warehouse_to_branch'
+                ? 'Direction: Warehouse → Branch'
+                : dataset.filters.direction === 'branch_to_warehouse'
+                ? 'Direction: Branch → Warehouse'
+                : 'Direction: All',
+        ];
+        if (dataset.filters.from_warehouse_id) {
+            const fw = store.getWarehouse(Number(dataset.filters.from_warehouse_id), teamId);
+            if (fw) activeFilterParts.push(`From: ${fw.name}`);
+        }
+        if (dataset.filters.to_warehouse_id) {
+            const tw = store.getWarehouse(Number(dataset.filters.to_warehouse_id), teamId);
+            if (tw) activeFilterParts.push(`To: ${tw.name}`);
+        }
+        if (dataset.filters.date_from || dataset.filters.date_to) {
+            activeFilterParts.push(`Date: ${dataset.filters.date_from || 'Start'} to ${dataset.filters.date_to || 'Today'}`);
+        }
+        if (dataset.filters.search) {
+            activeFilterParts.push(`Search: "${dataset.filters.search}"`);
+        }
+
+        const branchRowsHtml = dataset.branchBreakdown
+            .map(
+                (b, idx) => `
+                <tr>
+                    <td style="text-align:center;color:#64748b;">${idx + 1}</td>
+                    <td><strong>${escapeStickerHtml(b.warehouse_name)}</strong>${b.warehouse_code ? ` <span style="color:#64748b;font-family:monospace;font-size:11px;">(${escapeStickerHtml(b.warehouse_code)})</span>` : ''}</td>
+                    <td style="text-align:center;font-family:monospace;">${b.invoices_count}</td>
+                    <td style="text-align:center;font-family:monospace;color:#b45309;">${b.pending_count}</td>
+                    <td style="text-align:center;font-family:monospace;color:#047857;">${b.approved_count}</td>
+                    <td style="text-align:center;font-family:monospace;color:#be123c;">${b.rejected_count}</td>
+                    <td style="text-align:center;font-weight:800;font-family:monospace;">${Number(b.total_units || 0)}</td>
+                    <td style="text-align:right;font-family:monospace;">${sym}${fmtNum(b.total_cost_value)}</td>
+                    <td style="text-align:right;font-weight:700;font-family:monospace;">${sym}${fmtNum(b.total_retail_value)}</td>
+                </tr>`
+            )
+            .join('');
+
+        const invoiceRowsHtml = dataset.filteredInvoices
+            .map((inv, idx) => {
+                const st = inv.normalized_status || 'approved';
+                const statusBadge =
+                    st === 'pending_approval'
+                        ? '<span style="display:inline-block;padding:2px 7px;border-radius:4px;background:#fef3c7;color:#92400e;font-weight:800;font-size:10px;">PENDING</span>'
+                        : st === 'rejected'
+                        ? '<span style="display:inline-block;padding:2px 7px;border-radius:4px;background:#ffe4e6;color:#9f1239;font-weight:800;font-size:10px;">REJECTED</span>'
+                        : '<span style="display:inline-block;padding:2px 7px;border-radius:4px;background:#d1fae5;color:#065f46;font-weight:800;font-size:10px;">APPROVED</span>';
+                const dirText = inv.direction === 'branch_to_warehouse' ? 'Branch → WH' : 'WH → Branch';
+                const itemsSummary = (inv.items || [])
+                    .map((it) => `${it.size_style ? `${it.name} / ${it.size_style}` : it.name} × ${Number(it.quantity || 0)}`)
+                    .join('; ');
+                const auditLine =
+                    st === 'approved'
+                        ? `Approved${inv.approver?.name ? ` by ${inv.approver.name}` : ''}${inv.approved_at ? ` (${fmtDate(inv.approved_at)})` : ''}`
+                        : st === 'rejected'
+                        ? `Rejected${inv.rejecter?.name ? ` by ${inv.rejecter.name}` : ''}${inv.rejection_reason ? ` — ${inv.rejection_reason}` : ''}`
+                        : `Requested by ${inv.creator?.name || 'Staff'}`;
+                return `
+                    <tr>
+                        <td style="text-align:center;color:#64748b;">${idx + 1}</td>
+                        <td>
+                            <div style="font-weight:800;font-family:monospace;color:#0f172a;">${escapeStickerHtml(inv.invoice_no)}</div>
+                            <div style="font-size:10px;color:#64748b;">${escapeStickerHtml(fmtDate(inv.created_at))}</div>
+                            ${inv.voucher_no ? `<div style="font-size:10px;color:#4f46e5;font-weight:700;">Ref: ${escapeStickerHtml(inv.voucher_no)}</div>` : ''}
+                        </td>
+                        <td>
+                            <div style="font-size:10px;font-weight:800;color:#475569;text-transform:uppercase;">${dirText}</div>
+                            <div style="font-weight:700;color:#0f172a;">${escapeStickerHtml(inv.from_warehouse?.name || '—')} &rarr; ${escapeStickerHtml(inv.to_warehouse?.name || '—')}</div>
+                            <div style="font-size:10.5px;color:#64748b;margin-top:2px;">${escapeStickerHtml(auditLine)}</div>
+                        </td>
+                        <td style="font-size:11px;color:#334155;max-width:260px;">${escapeStickerHtml(itemsSummary)}</td>
+                        <td style="text-align:center;font-weight:800;font-family:monospace;">${Number(inv.total_quantity || 0)}</td>
+                        <td style="text-align:right;font-family:monospace;">${sym}${fmtNum(inv.total_cost_value)}</td>
+                        <td style="text-align:right;font-weight:700;font-family:monospace;">${sym}${fmtNum(inv.total_retail_value)}</td>
+                        <td style="text-align:center;">${statusBadge}</td>
+                    </tr>`;
+            })
+            .join('');
+
+        const autoPrint = req.query.autoprint === '1' || req.query.autoprint === 'true';
+        const generatedAt = fmtDate(new Date().toISOString());
+
+        const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Stock Transfer Approval &amp; Dispatch Report — ${escapeStickerHtml(team?.name || 'RetailCore')}</title>
+<style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 20px; background: #f1f5f9; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #0f172a; }
+    .toolbar { max-width: 1080px; margin: 0 auto 14px; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    .btn { padding: 8px 16px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; color: #334155; font-size: 13px; font-weight: 700; cursor: pointer; text-decoration: none; }
+    .btn-primary { background: #0f172a; border-color: #0f172a; color: #fff; }
+    .sheet { max-width: 1080px; margin: 0 auto; background: #fff; border-radius: 14px; padding: 28px; box-shadow: 0 10px 30px rgba(15,23,42,.08); }
+    .header { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #e2e8f0; padding-bottom: 16px; margin-bottom: 16px; gap: 16px; }
+    .company-name { font-size: 20px; font-weight: 900; margin: 0; }
+    .meta-sub { font-size: 11.5px; color: #475569; margin-top: 4px; }
+    .filter-bar { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px 12px; font-size: 11.5px; color: #334155; margin-bottom: 16px; }
+    .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 20px; }
+    .kpi { border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 14px; background: #f8fafc; }
+    .kpi-label { font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: .05em; color: #64748b; }
+    .kpi-val { font-size: 18px; font-weight: 900; font-family: monospace; margin-top: 4px; color: #0f172a; }
+    .kpi-sub { font-size: 10.5px; color: #64748b; margin-top: 2px; }
+    h2 { font-size: 13px; font-weight: 800; text-transform: uppercase; letter-spacing: .05em; color: #334155; margin: 18px 0 8px; }
+    table { width: 100%; border-collapse: collapse; font-size: 11.5px; margin-bottom: 16px; }
+    th { background: #f8fafc; color: #475569; font-size: 10px; text-transform: uppercase; letter-spacing: .04em; padding: 8px; border-top: 1px solid #cbd5e1; border-bottom: 1px solid #cbd5e1; text-align: left; }
+    td { padding: 8px; border-bottom: 1px solid #e2e8f0; vertical-align: top; }
+    tfoot td { background: #f8fafc; font-weight: 800; border-top: 2px solid #cbd5e1; border-bottom: 2px solid #cbd5e1; }
+    @media print {
+        body { background: #fff; padding: 0; }
+        .toolbar { display: none !important; }
+        .sheet { box-shadow: none; border-radius: 0; padding: 12px; max-width: none; }
+    }
+</style>
+</head>
+<body>
+    <div class="toolbar">
+        <a href="/inventory/transfers/pending-approvals" class="btn">&larr; Back to Transfer Approvals</a>
+        <button type="button" onclick="window.print()" class="btn btn-primary">Print Transfer Report</button>
+    </div>
+    <div class="sheet">
+        <div class="header">
+            <div>
+                <h1 class="company-name">${escapeStickerHtml(team?.name || 'RetailCore ERP')}</h1>
+                <div class="meta-sub">
+                    ${team?.address ? `${escapeStickerHtml(team.address)} &bull; ` : ''}${team?.phone ? `Phone: ${escapeStickerHtml(team.phone)}` : ''}
+                </div>
+            </div>
+            <div style="text-align:right;">
+                <div style="font-size:13px;font-weight:900;color:#4f46e5;letter-spacing:.04em;text-transform:uppercase;">Stock Transfer Approval &amp; Dispatch Report</div>
+                <div class="meta-sub">Generated: <strong>${escapeStickerHtml(generatedAt)}</strong></div>
+            </div>
+        </div>
+
+        <div class="filter-bar"><strong>Report Scope:</strong> ${escapeStickerHtml(activeFilterParts.join('  |  '))}</div>
+
+        <div class="kpis">
+            <div class="kpi" style="border-color:#fde68a;background:#fffbeb;">
+                <div class="kpi-label" style="color:#92400e;">Pending Approval</div>
+                <div class="kpi-val" style="color:#b45309;">${dataset.metrics.pending_count}</div>
+                <div class="kpi-sub">${dataset.metrics.pending_units} units (${sym}${fmtNum(dataset.metrics.pending_cost_value)})</div>
+            </div>
+            <div class="kpi" style="border-color:#a7f3d0;background:#ecfdf5;">
+                <div class="kpi-label" style="color:#065f46;">Approved &amp; Stocked</div>
+                <div class="kpi-val" style="color:#047857;">${dataset.metrics.approved_count}</div>
+                <div class="kpi-sub">${dataset.metrics.approved_units} units (${sym}${fmtNum(dataset.metrics.approved_cost_value)})</div>
+            </div>
+            <div class="kpi" style="border-color:#fecdd3;background:#fff1f2;">
+                <div class="kpi-label" style="color:#9f1239;">Rejected (No Stock)</div>
+                <div class="kpi-val" style="color:#be123c;">${dataset.metrics.rejected_count}</div>
+                <div class="kpi-sub">${dataset.metrics.rejected_units} units declined</div>
+            </div>
+            <div class="kpi">
+                <div class="kpi-label">Filtered Selection</div>
+                <div class="kpi-val">${dataset.filteredTotals.invoices_count} Inv</div>
+                <div class="kpi-sub">${dataset.filteredTotals.total_units} units &bull; ${sym}${fmtNum(dataset.filteredTotals.total_retail_value)} MRP</div>
+            </div>
+        </div>
+
+        ${
+            dataset.branchBreakdown.length > 0
+                ? `<h2>Destination Branch / Warehouse Breakdown</h2>
+        <table>
+            <thead>
+                <tr>
+                    <th style="width:36px;text-align:center;">#</th>
+                    <th>Destination Branch / Hub</th>
+                    <th style="text-align:center;">Invoices</th>
+                    <th style="text-align:center;">Pending</th>
+                    <th style="text-align:center;">Approved</th>
+                    <th style="text-align:center;">Rejected</th>
+                    <th style="text-align:center;">Total Units</th>
+                    <th style="text-align:right;">Cost Value</th>
+                    <th style="text-align:right;">Retail Value</th>
+                </tr>
+            </thead>
+            <tbody>${branchRowsHtml}</tbody>
+        </table>`
+                : ''
+        }
+
+        <h2>Transfer Invoice Register (${dataset.filteredInvoices.length})</h2>
+        <table>
+            <thead>
+                <tr>
+                    <th style="width:36px;text-align:center;">#</th>
+                    <th>Invoice &amp; Date</th>
+                    <th>Route &amp; Audit</th>
+                    <th>Items (Item / Size SL × Qty)</th>
+                    <th style="text-align:center;">Qty</th>
+                    <th style="text-align:right;">Cost Total</th>
+                    <th style="text-align:right;">Retail Total</th>
+                    <th style="text-align:center;">Status</th>
+                </tr>
+            </thead>
+            <tbody>
+                ${
+                    invoiceRowsHtml ||
+                    '<tr><td colspan="8" style="text-align:center;color:#64748b;padding:24px;">No transfer invoices match the selected filters.</td></tr>'
+                }
+            </tbody>
+            <tfoot>
+                <tr>
+                    <td colspan="4" style="text-align:right;">TOTAL (${dataset.filteredTotals.invoices_count} Invoice(s))</td>
+                    <td style="text-align:center;font-family:monospace;">${dataset.filteredTotals.total_units}</td>
+                    <td style="text-align:right;font-family:monospace;">${sym}${fmtNum(dataset.filteredTotals.total_cost_value)}</td>
+                    <td style="text-align:right;font-family:monospace;">${sym}${fmtNum(dataset.filteredTotals.total_retail_value)}</td>
+                    <td></td>
+                </tr>
+            </tfoot>
+        </table>
+    </div>
+    ${autoPrint ? '<script>window.addEventListener("load", function () { setTimeout(function () { window.print(); }, 250); });</script>' : ''}
+</body>
+</html>`;
+
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        return res.send(html);
+    });
+
+    router.get('/inventory/transfers/invoices/:invoice', (req, res) => {
+        let resolvedUser = req.currentUser || null;
+        let resolvedTeam = req.currentTeam || null;
+
+        if (req.query.pt) {
+            const verified = verifyBarcodePrintToken(req.query.pt, store);
+            if (verified) {
+                resolvedUser = verified.user;
+                resolvedTeam = verified.team;
+            }
+        }
+
+        const teamId = resolvedTeam?.id ? Number(resolvedTeam.id) : getTeamId(req);
+        const rawParam = String(req.params.invoice || '').trim();
+        const numericId = Number(rawParam);
+
+        const matchesParam = (x) =>
+            (Number.isFinite(numericId) && Number(x.id) === numericId) ||
+            String(x.invoice_no || '').toLowerCase() === rawParam.toLowerCase();
+
+        let inv = teamId
+            ? store.stockTransferInvoices.find((x) => matchesParam(x) && Number(x.team_id) === teamId)
+            : null;
+
+        if (!inv && resolvedUser) {
+            const candidate = store.stockTransferInvoices.find((x) => matchesParam(x));
+            if (
+                candidate &&
+                (resolvedUser.is_super_admin ||
+                    (resolvedUser.team_ids || []).map(Number).includes(Number(candidate.team_id)))
+            ) {
+                inv = candidate;
+                resolvedTeam = store.teams.find((t) => Number(t.id) === Number(candidate.team_id)) || resolvedTeam;
+            }
+        }
+
+        if (!inv) {
+            return res.status(404).send('Transfer Dispatch Invoice not found.');
+        }
+
+        const hydrated = store.hydrateStockTransferInvoice(inv);
+        const team = resolvedTeam || store.teams.find((t) => Number(t.id) === Number(inv.team_id)) || null;
+        const sym = escapeStickerHtml(team?.currency_symbol || '৳');
+        const isReturn = hydrated.direction === 'branch_to_warehouse';
+        const docTitle = isReturn ? 'BRANCH RETURN TRANSFER INVOICE' : 'STOCK DISPATCH INVOICE';
+        const accentColor = isReturn ? '#059669' : '#4f46e5';
+        const formattedDate = hydrated.created_at
+            ? new Date(hydrated.created_at).toLocaleString('en-GB', {
+                  day: '2-digit',
+                  month: 'short',
+                  year: 'numeric',
+                  hour: '2-digit',
+                  minute: '2-digit',
+              })
+            : '';
+
+        const fmtNum = (n) =>
+            Number(n || 0).toLocaleString('en-US', {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+            });
+
+        const itemRowsHtml = (hydrated.items || [])
+            .map((it, idx) => {
+                const label = it.size_style ? `${it.name} / ${it.size_style}` : it.name;
+                return `
+                    <tr>
+                        <td style="text-align:center;color:#64748b;">${idx + 1}</td>
+                        <td>
+                            <div style="font-weight:700;color:#0f172a;">${escapeStickerHtml(label)}</div>
+                            <div style="font-size:11px;color:#64748b;font-family:monospace;">
+                                ${it.barcode ? `Barcode: ${escapeStickerHtml(it.barcode)}` : ''}${it.barcode && it.sku ? ' &bull; ' : ''}${it.sku ? `SKU: ${escapeStickerHtml(it.sku)}` : ''}
+                            </div>
+                        </td>
+                        <td style="text-align:center;">${escapeStickerHtml(it.unit || 'PCS')}</td>
+                        <td style="text-align:center;font-weight:800;font-family:monospace;font-size:13px;">${Number(it.quantity || 0)}</td>
+                        <td style="text-align:right;font-family:monospace;">${sym}${fmtNum(it.unit_cost)}</td>
+                        <td style="text-align:right;font-family:monospace;">${sym}${fmtNum(it.unit_price)}</td>
+                        <td style="text-align:right;font-weight:700;font-family:monospace;">${sym}${fmtNum(it.total_cost)}</td>
+                        <td style="text-align:right;font-weight:700;font-family:monospace;">${sym}${fmtNum(it.total_retail)}</td>
+                    </tr>
+                `;
+            })
+            .join('');
+
+        const autoPrint = req.query.autoprint === '1' || req.query.autoprint === 'true';
+        const normStatus = hydrated.normalized_status || 'approved';
+        const statusBannerHtml =
+            normStatus === 'pending_approval'
+                ? `<div style="margin-bottom:16px;padding:10px 14px;border-radius:8px;background:#fffbeb;border:1px solid #f59e0b;color:#92400e;font-size:12px;font-weight:800;display:flex;justify-content:space-between;align-items:center;">
+                    <span>STATUS: PENDING APPROVAL &mdash; STOCK NOT YET ADDED TO DESTINATION</span>
+                    <span style="font-weight:600;">Awaiting Manager Approval</span>
+                  </div>`
+                : normStatus === 'rejected'
+                ? `<div style="margin-bottom:16px;padding:10px 14px;border-radius:8px;background:#fff1f2;border:1px solid #f43f5e;color:#9f1239;font-size:12px;font-weight:800;">
+                    <div>STATUS: REJECTED &mdash; NO STOCK WAS MOVED OR ADDED</div>
+                    ${hydrated.rejection_reason ? `<div style="font-weight:600;margin-top:3px;">Reason: ${escapeStickerHtml(hydrated.rejection_reason)}${hydrated.rejecter?.name ? ` (by ${escapeStickerHtml(hydrated.rejecter.name)})` : ''}</div>` : ''}
+                  </div>`
+                : `<div style="margin-bottom:16px;padding:10px 14px;border-radius:8px;background:#ecfdf5;border:1px solid #10b981;color:#065f46;font-size:12px;font-weight:800;display:flex;justify-content:space-between;align-items:center;">
+                    <span>STATUS: APPROVED &amp; STOCK POSTED</span>
+                    <span style="font-weight:600;">${hydrated.approver?.name ? `Approved by ${escapeStickerHtml(hydrated.approver.name)}` : 'Stock Updated'}</span>
+                  </div>`;
+
+        const backHref = req.query.from === 'approvals' ? '/inventory/transfers/pending-approvals' : '/inventory/transfers';
+        const backLabel = req.query.from === 'approvals' ? '&larr; Back to Pending Approvals' : '&larr; Back to Transfers';
+
+        const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>${escapeStickerHtml(hydrated.invoice_no)} — ${docTitle}</title>
+<style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 24px; background: #f1f5f9; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #0f172a; }
+    .toolbar { max-width: 880px; margin: 0 auto 14px; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    .btn { padding: 8px 16px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; color: #334155; font-size: 13px; font-weight: 700; cursor: pointer; text-decoration: none; }
+    .btn-primary { background: ${accentColor}; border-color: ${accentColor}; color: #fff; }
+    .sheet { max-width: 880px; margin: 0 auto; background: #fff; border-radius: 14px; padding: 32px; box-shadow: 0 10px 30px rgba(15,23,42,.08); }
+    .header { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #e2e8f0; padding-bottom: 18px; margin-bottom: 20px; gap: 16px; }
+    .company-name { font-size: 22px; font-weight: 900; color: #0f172a; margin: 0; }
+    .company-meta { font-size: 12px; color: #475569; margin-top: 4px; line-height: 1.5; }
+    .doc-badge { display: inline-block; padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: 800; letter-spacing: .06em; color: #fff; background: ${accentColor}; }
+    .inv-no { font-size: 20px; font-weight: 900; font-family: monospace; color: #0f172a; margin-top: 6px; }
+    .meta-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 20px; }
+    .meta-card { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 14px; }
+    .meta-label { font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: .06em; color: #64748b; margin-bottom: 4px; }
+    .meta-title { font-size: 15px; font-weight: 800; color: #0f172a; }
+    .meta-sub { font-size: 12px; color: #475569; margin-top: 2px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th { background: #f8fafc; color: #475569; font-size: 10.5px; text-transform: uppercase; letter-spacing: .04em; padding: 9px 10px; border-top: 1px solid #cbd5e1; border-bottom: 1px solid #cbd5e1; text-align: left; }
+    td { padding: 9px 10px; border-bottom: 1px solid #e2e8f0; vertical-align: top; }
+    tfoot td { background: #f8fafc; font-weight: 800; border-top: 2px solid #cbd5e1; border-bottom: 2px solid #cbd5e1; }
+    .notes { margin-top: 16px; padding: 10px 14px; background: #f8fafc; border-left: 3px solid ${accentColor}; border-radius: 6px; font-size: 12px; color: #334155; }
+    .sigs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; margin-top: 56px; text-align: center; font-size: 12px; color: #475569; }
+    .sig-line { border-top: 1px solid #94a3b8; padding-top: 6px; font-weight: 700; color: #0f172a; }
+    @media print {
+        body { background: #fff; padding: 0; }
+        .toolbar { display: none !important; }
+        .sheet { box-shadow: none; border-radius: 0; padding: 16px; max-width: none; }
+    }
+</style>
+</head>
+<body>
+    <div class="toolbar">
+        <a href="${backHref}" class="btn">${backLabel}</a>
+        <button type="button" onclick="window.print()" class="btn btn-primary">Print Dispatch Invoice</button>
+    </div>
+    <div class="sheet">
+        <div class="header">
+            <div>
+                <h1 class="company-name">${escapeStickerHtml(team?.name || 'RetailCore ERP')}</h1>
+                <div class="company-meta">
+                    ${team?.address ? `${escapeStickerHtml(team.address)}<br/>` : ''}
+                    ${team?.phone ? `Phone: ${escapeStickerHtml(team.phone)}` : ''}${team?.phone && team?.email ? ' &bull; ' : ''}${team?.email ? `Email: ${escapeStickerHtml(team.email)}` : ''}
+                </div>
+            </div>
+            <div style="text-align:right;">
+                <span class="doc-badge">${docTitle}</span>
+                <div class="inv-no">${escapeStickerHtml(hydrated.invoice_no)}</div>
+                <div style="font-size:12px;color:#475569;margin-top:4px;">Date: <strong>${escapeStickerHtml(formattedDate)}</strong></div>
+                ${hydrated.voucher_no ? `<div style="font-size:11.5px;color:#4f46e5;font-weight:700;margin-top:2px;">Source Purchase Voucher: ${escapeStickerHtml(hydrated.voucher_no)}</div>` : ''}
+            </div>
+        </div>
+
+        ${statusBannerHtml}
+
+        <div class="meta-grid">
+            <div class="meta-card">
+                <div class="meta-label">Dispatched From (${isReturn ? 'Branch / Shop' : 'Main Warehouse'})</div>
+                <div class="meta-title">${escapeStickerHtml(hydrated.from_warehouse?.name || 'Source Warehouse')}</div>
+                <div class="meta-sub">Code: ${escapeStickerHtml(hydrated.from_warehouse?.code || 'N/A')}${hydrated.from_warehouse?.location ? ` &bull; ${escapeStickerHtml(hydrated.from_warehouse.location)}` : ''}</div>
+            </div>
+            <div class="meta-card" style="border-color:${accentColor}44;background:${accentColor}08;">
+                <div class="meta-label" style="color:${accentColor};">Delivered To (${isReturn ? 'Main Warehouse' : 'Branch / Shop'})</div>
+                <div class="meta-title">${escapeStickerHtml(hydrated.to_warehouse?.name || 'Destination Branch')}</div>
+                <div class="meta-sub">Code: ${escapeStickerHtml(hydrated.to_warehouse?.code || 'N/A')}${hydrated.to_warehouse?.location ? ` &bull; ${escapeStickerHtml(hydrated.to_warehouse.location)}` : ''}</div>
+            </div>
+        </div>
+
+        <table>
+            <thead>
+                <tr>
+                    <th style="width:40px;text-align:center;">#</th>
+                    <th>Item / Size SL / Style</th>
+                    <th style="text-align:center;">Unit</th>
+                    <th style="text-align:center;">Qty</th>
+                    <th style="text-align:right;">Cost Rate</th>
+                    <th style="text-align:right;">Sale Rate</th>
+                    <th style="text-align:right;">Cost Total</th>
+                    <th style="text-align:right;">Retail Value</th>
+                </tr>
+            </thead>
+            <tbody>
+                ${itemRowsHtml}
+            </tbody>
+            <tfoot>
+                <tr>
+                    <td colspan="3" style="text-align:right;">TOTAL (${hydrated.total_items || (hydrated.items || []).length} Item(s))</td>
+                    <td style="text-align:center;font-family:monospace;font-size:14px;">${Number(hydrated.total_quantity || 0)}</td>
+                    <td colspan="2"></td>
+                    <td style="text-align:right;font-family:monospace;">${sym}${fmtNum(hydrated.total_cost_value)}</td>
+                    <td style="text-align:right;font-family:monospace;">${sym}${fmtNum(hydrated.total_retail_value)}</td>
+                </tr>
+            </tfoot>
+        </table>
+
+        ${hydrated.notes ? `<div class="notes"><strong>Dispatch Notes:</strong> ${escapeStickerHtml(hydrated.notes)}</div>` : ''}
+
+        <div class="sigs">
+            <div>
+                <div style="font-size:11px;color:#64748b;margin-bottom:28px;">${escapeStickerHtml(hydrated.creator?.name || 'Warehouse Staff')}</div>
+                <div class="sig-line">Prepared / Requested By</div>
+            </div>
+            <div>
+                <div style="font-size:11px;color:#64748b;margin-bottom:28px;">${escapeStickerHtml(hydrated.approver?.name || 'Pending Approval')}</div>
+                <div class="sig-line">Approved By (Manager)</div>
+            </div>
+            <div>
+                <div style="font-size:11px;color:#64748b;margin-bottom:28px;">&nbsp;</div>
+                <div class="sig-line">Received By (${escapeStickerHtml(hydrated.to_warehouse?.name || 'Branch')})</div>
+            </div>
+        </div>
+    </div>
+    ${autoPrint ? '<script>window.addEventListener("load", function () { setTimeout(function () { window.print(); }, 250); });</script>' : ''}
+</body>
+</html>`;
+
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        return res.send(html);
     });
 
     router.post('/inventory/adjust', (req, res) => {
@@ -526,32 +1343,67 @@ export function createInventoryAndCatalogRouter(store, inertia) {
     router.post('/inventory/transfer', (req, res) => {
         const teamId = getTeamId(req);
         const redirectTarget = req.body.redirect_to === '/inventory/transfers' ? '/inventory/transfers' : '/inventory';
+        const direction = req.body.transfer_direction === 'branch_to_warehouse' ? 'branch_to_warehouse' : 'warehouse_to_branch';
         try {
-            if (Array.isArray(req.body.transfers) && req.body.transfers.length > 0) {
-                const summary = store.transferStockBatch({
-                    fromWarehouseId: req.body.from_warehouse_id,
-                    transfers: req.body.transfers,
-                    reason: req.body.reason,
-                    voucherNo: req.body.voucher_no,
-                    userId: req.currentUser?.id || 2,
-                    teamId,
-                });
-                const refSuffix = req.body.voucher_no ? ` (Ref: ${String(req.body.voucher_no).trim()})` : '';
-                return inertiaRedirect(req, res, redirectTarget, {
-                    success: `Transferred ${summary.total_units} unit(s) across ${summary.destinations_count} shop(s)/warehouse(s)${refSuffix}.`,
-                });
+            const rawTransfers =
+                Array.isArray(req.body.transfers) && req.body.transfers.length > 0
+                    ? req.body.transfers
+                    : req.body.product_id && req.body.to_warehouse_id && req.body.quantity
+                    ? [
+                          {
+                              product_id: req.body.product_id,
+                              to_warehouse_id: req.body.to_warehouse_id,
+                              quantity: req.body.quantity,
+                          },
+                      ]
+                    : [];
+
+            if (rawTransfers.length === 0) {
+                throw new Error('Please add at least one product and quantity greater than 0.');
             }
 
-            store.transferStock({
-                productId: req.body.product_id,
+            const isBranchToWarehouse = direction === 'branch_to_warehouse';
+            const cleanReason = String(req.body.reason || '').trim();
+            const finalReason = isBranchToWarehouse
+                ? cleanReason || 'Branch to Main Warehouse Return Transfer (Barcode)'
+                : cleanReason;
+            const voucherNo = isBranchToWarehouse ? '' : String(req.body.voucher_no || '').trim();
+
+            const summary = store.createPendingStockTransferBatch({
                 fromWarehouseId: req.body.from_warehouse_id,
-                toWarehouseId: req.body.to_warehouse_id,
-                quantity: req.body.quantity,
-                reason: req.body.reason,
+                transfers: rawTransfers,
+                reason: finalReason,
+                voucherNo,
+                direction,
                 userId: req.currentUser?.id || 2,
                 teamId,
             });
-            return inertiaRedirect(req, res, redirectTarget, { success: 'Stock transferred between warehouses.' });
+
+            const createdInvoices = summary.invoices || [];
+
+            if (isBranchToWarehouse) {
+                const firstInv = createdInvoices[0];
+                const invTag = firstInv ? ` (${firstInv.invoice_no})` : '';
+                return inertiaRedirect(req, res, redirectTarget, {
+                    success: `Return transfer request${invTag} for ${summary.total_units} unit(s) submitted for approval — stock will be added to ${firstInv?.to_warehouse?.name || 'Main Warehouse'} once approved.`,
+                });
+            }
+
+            if (createdInvoices.length === 1) {
+                const inv = createdInvoices[0];
+                const refSuffix = voucherNo ? ` (Ref: ${voucherNo})` : '';
+                return inertiaRedirect(req, res, redirectTarget, {
+                    success: `Transfer Invoice ${inv.invoice_no} (${inv.total_quantity} unit(s) to ${inv.to_warehouse?.name || 'Branch'})${refSuffix} submitted to Stock Transfer Pending Approval — stock will be added after approval.`,
+                });
+            }
+
+            const invListText = createdInvoices
+                .map((inv) => `${inv.invoice_no} (${inv.to_warehouse?.name || 'Branch'})`)
+                .join(', ');
+            const refSuffix = voucherNo ? ` (Ref: ${voucherNo})` : '';
+            return inertiaRedirect(req, res, redirectTarget, {
+                success: `Submitted ${summary.total_units} unit(s) across ${summary.destinations_count} branches (${invListText})${refSuffix} to Stock Transfer Pending Approval — stock will update after approval.`,
+            });
         } catch (err) {
             return inertiaRedirect(req, res, redirectTarget, { error: err.message });
         }

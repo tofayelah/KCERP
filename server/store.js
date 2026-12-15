@@ -496,6 +496,8 @@ export function createStore() {
         { id: 5, team_id: 1, warehouse_id: 1, product_id: 2, product_variant_id: null, type: 'in', quantity: 18, quantity_change: 18, quantity_after: 18, unit_cost: 46000, reason: 'PO #PO-2026-002 Inbound Receipt', reference_type: 'purchase_order', reference_id: 2, created_by: 2, created_at: daysAgoIso(5) },
     ];
 
+    const stockTransferInvoices = [];
+
     const customers = [
         { id: 1, team_id: 1, name: 'Walk-in Customer', email: '', phone: '01700000001', address: 'Retail Counter', company_name: '', opening_balance: 0, is_default: true },
         { id: 2, team_id: 1, name: 'Grameen Digital Solutions', email: 'procurement@grameendigital.com.bd', phone: '01711223344', address: 'Gulshan-2, Dhaka 1212', company_name: 'Grameen Digital Solutions Ltd.', opening_balance: 25000, is_default: false },
@@ -1215,6 +1217,59 @@ export function createStore() {
         };
     }
 
+    function hydrateStockTransferInvoice(inv) {
+        if (!inv) return inv;
+        const tid = inv.team_id ?? null;
+        const mapUser = (uid) => {
+            if (!uid) return null;
+            const u = users.find((x) => Number(x.id) === Number(uid)) || null;
+            return u ? { id: u.id, name: u.name, email: u.email, role: u.role } : null;
+        };
+        const rawStatus = String(inv.status || 'dispatched').toLowerCase();
+        const normalizedStatus =
+            rawStatus === 'pending_approval'
+                ? 'pending_approval'
+                : rawStatus === 'rejected'
+                ? 'rejected'
+                : 'approved';
+        return {
+            ...inv,
+            normalized_status: normalizedStatus,
+            from_warehouse: getWarehouse(inv.from_warehouse_id, tid),
+            to_warehouse: getWarehouse(inv.to_warehouse_id, tid),
+            creator: mapUser(inv.created_by),
+            approver: mapUser(inv.approved_by),
+            rejecter: mapUser(inv.rejected_by),
+            items: (inv.items || []).map((it) => {
+                const prod = getProduct(it.product_id, tid);
+                return {
+                    ...it,
+                    name: it.name || prod?.name || `Product #${it.product_id}`,
+                    size_style: it.size_style ?? prod?.size_style ?? '',
+                    sku: it.sku || prod?.sku || '',
+                    barcode: it.barcode || prod?.barcode || '',
+                    unit: it.unit || prod?.unit || 'PCS',
+                    product: prod,
+                };
+            }),
+        };
+    }
+
+    function nextTransferInvoiceNo(teamId, direction = 'warehouse_to_branch') {
+        const prefix = direction === 'branch_to_warehouse' ? 'RT' : 'TI';
+        const year = new Date().getFullYear();
+        const pattern = new RegExp(`^${prefix}-${year}-(\\d+)$`, 'i');
+        let maxSeq = 0;
+        for (const inv of forTeam(stockTransferInvoices, teamId)) {
+            const match = String(inv.invoice_no || '').match(pattern);
+            if (match) {
+                const n = Number(match[1]);
+                if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+            }
+        }
+        return `${prefix}-${year}-${String(maxSeq + 1).padStart(4, '0')}`;
+    }
+
     function paginate(items, page = 1, perPage = 15, basePath = '', query = {}) {
         const currentPage = Math.max(1, Number(page) || 1);
         const total = items.length;
@@ -1417,6 +1472,9 @@ export function createStore() {
         toWarehouseId,
         quantity,
         reason,
+        voucherNo = '',
+        transferInvoiceId = null,
+        transferInvoiceNo = '',
         userId = 2,
         teamId = null,
         skipPersist = false,
@@ -1490,13 +1548,16 @@ export function createStore() {
             stockLevels.push(toLevel);
         }
 
-        const refId = genId();
+        const refId = transferInvoiceId || genId();
+        const cleanVoucherNo = String(voucherNo || '').trim() || null;
+        const cleanTransferInvoiceNo = String(transferInvoiceNo || '').trim() || null;
+        const invTag = cleanTransferInvoiceNo ? ` [${cleanTransferInvoiceNo}]` : '';
         const outReason = reason
-            ? `${reason} (→ ${toW?.name || 'Target Hub'})`
-            : `Transfer to ${toW?.name || 'Target Hub'}`;
+            ? `${reason}${invTag} (→ ${toW?.name || 'Target Hub'})`
+            : `Transfer to ${toW?.name || 'Target Hub'}${invTag}`;
         const inReason = reason
-            ? `${reason} (← ${fromW?.name || 'Source Hub'})`
-            : `Transfer from ${fromW?.name || 'Source Hub'}`;
+            ? `${reason}${invTag} (← ${fromW?.name || 'Source Hub'})`
+            : `Transfer from ${fromW?.name || 'Source Hub'}${invTag}`;
 
         stockMovements.push(
             {
@@ -1511,6 +1572,9 @@ export function createStore() {
                 quantity_after: remainingSourceAfter,
                 unit_cost: Number(p?.cost_price || 0),
                 reason: outReason,
+                voucher_no: cleanVoucherNo,
+                transfer_invoice_id: transferInvoiceId ? Number(transferInvoiceId) : null,
+                transfer_invoice_no: cleanTransferInvoiceNo,
                 reference_type: 'transfer',
                 reference_id: refId,
                 created_by: userId,
@@ -1528,6 +1592,9 @@ export function createStore() {
                 quantity_after: toLevel.quantity,
                 unit_cost: Number(p?.cost_price || 0),
                 reason: inReason,
+                voucher_no: cleanVoucherNo,
+                transfer_invoice_id: transferInvoiceId ? Number(transferInvoiceId) : null,
+                transfer_invoice_no: cleanTransferInvoiceNo,
                 reference_type: 'transfer',
                 reference_id: refId,
                 created_by: userId,
@@ -1540,12 +1607,22 @@ export function createStore() {
         }
     }
 
-    function transferStockBatch({ fromWarehouseId, transfers, reason = '', voucherNo = '', userId = 2, teamId = null }) {
+    function transferStockBatch({
+        fromWarehouseId,
+        transfers,
+        reason = '',
+        voucherNo = '',
+        direction = 'warehouse_to_branch',
+        userId = 2,
+        teamId = null,
+    }) {
         const fromW = getWarehouse(fromWarehouseId, teamId);
         const resolvedTeamId = Number(teamId ?? fromW?.team_id ?? 0);
         if (!resolvedTeamId || !fromW) {
             throw new Error('Source warehouse not found in your workspace.');
         }
+
+        const resolvedDirection = direction === 'branch_to_warehouse' ? 'branch_to_warehouse' : 'warehouse_to_branch';
 
         const normalizedLines = (Array.isArray(transfers) ? transfers : [])
             .map((line) => ({
@@ -1561,7 +1638,7 @@ export function createStore() {
 
         // Phase 1: Validate every line & aggregate per-product demand before mutating state
         const demandByProduct = new Map();
-        const destinationIds = new Set();
+        const linesByDestination = new Map();
 
         for (const line of normalizedLines) {
             if (line.toWarehouseId === Number(fromWarehouseId)) {
@@ -1575,8 +1652,16 @@ export function createStore() {
             if (!prod) {
                 throw new Error('One of the selected products was not found in your catalog.');
             }
-            destinationIds.add(line.toWarehouseId);
             demandByProduct.set(line.productId, Number(((demandByProduct.get(line.productId) || 0) + line.quantity).toFixed(4)));
+
+            if (!linesByDestination.has(line.toWarehouseId)) {
+                linesByDestination.set(line.toWarehouseId, new Map());
+            }
+            const destProductMap = linesByDestination.get(line.toWarehouseId);
+            destProductMap.set(
+                line.productId,
+                Number(((destProductMap.get(line.productId) || 0) + line.quantity).toFixed(4))
+            );
         }
 
         for (const [productId, totalReq] of demandByProduct.entries()) {
@@ -1590,37 +1675,391 @@ export function createStore() {
             }
         }
 
-        // Phase 2: Execute all transfers atomically
-        const cleanVoucher = String(voucherNo || '').trim();
+        // Phase 2: Create one grouped Dispatch Invoice per destination branch/warehouse and execute all transfers atomically
+        const cleanVoucher = resolvedDirection === 'branch_to_warehouse' ? '' : String(voucherNo || '').trim();
         const cleanReason = String(reason || '').trim();
         const finalReason = cleanVoucher
             ? cleanReason
                 ? `${cleanReason} [Ref: ${cleanVoucher}]`
-                : `Stock split transfer from ${cleanVoucher}`
+                : `Stock dispatch from ${cleanVoucher}`
             : cleanReason || '';
 
+        const createdInvoices = [];
         let totalUnits = 0;
-        for (const line of normalizedLines) {
-            transferStock({
-                productId: line.productId,
-                fromWarehouseId: Number(fromWarehouseId),
-                toWarehouseId: line.toWarehouseId,
-                quantity: line.quantity,
-                reason: finalReason,
-                userId,
-                teamId: resolvedTeamId,
-                skipPersist: true,
-            });
-            totalUnits = Number((totalUnits + line.quantity).toFixed(4));
+
+        for (const [toWarehouseId, destProductMap] of linesByDestination.entries()) {
+            const invoiceId = genId();
+            const invoiceNo = nextTransferInvoiceNo(resolvedTeamId, resolvedDirection);
+            const invoiceItems = [];
+            let invTotalQty = 0;
+            let invTotalCost = 0;
+            let invTotalRetail = 0;
+
+            for (const [productId, qty] of destProductMap.entries()) {
+                const prod = getProduct(productId, resolvedTeamId);
+                const unitCost = Number(prod?.cost_price || 0);
+                const unitPrice = Number(prod?.selling_price ?? prod?.unit_price ?? prod?.mrp ?? 0);
+                const totalCost = Number((qty * unitCost).toFixed(2));
+                const totalRetail = Number((qty * unitPrice).toFixed(2));
+
+                transferStock({
+                    productId,
+                    fromWarehouseId: Number(fromWarehouseId),
+                    toWarehouseId,
+                    quantity: qty,
+                    reason: finalReason,
+                    voucherNo: cleanVoucher,
+                    transferInvoiceId: invoiceId,
+                    transferInvoiceNo: invoiceNo,
+                    userId,
+                    teamId: resolvedTeamId,
+                    skipPersist: true,
+                });
+
+                invoiceItems.push({
+                    product_id: productId,
+                    name: prod?.name || `Product #${productId}`,
+                    size_style: prod?.size_style || '',
+                    sku: prod?.sku || '',
+                    barcode: prod?.barcode || '',
+                    unit: prod?.unit || 'PCS',
+                    quantity: qty,
+                    unit_cost: unitCost,
+                    unit_price: unitPrice,
+                    total_cost: totalCost,
+                    total_retail: totalRetail,
+                });
+
+                invTotalQty = Number((invTotalQty + qty).toFixed(4));
+                invTotalCost = Number((invTotalCost + totalCost).toFixed(2));
+                invTotalRetail = Number((invTotalRetail + totalRetail).toFixed(2));
+                totalUnits = Number((totalUnits + qty).toFixed(4));
+            }
+
+            const invoiceRecord = {
+                id: invoiceId,
+                team_id: resolvedTeamId,
+                invoice_no: invoiceNo,
+                direction: resolvedDirection,
+                from_warehouse_id: Number(fromWarehouseId),
+                to_warehouse_id: Number(toWarehouseId),
+                voucher_no: cleanVoucher || null,
+                notes: cleanReason || '',
+                items: invoiceItems,
+                total_items: invoiceItems.length,
+                total_quantity: invTotalQty,
+                total_cost_value: invTotalCost,
+                total_retail_value: invTotalRetail,
+                status: resolvedDirection === 'branch_to_warehouse' ? 'returned' : 'dispatched',
+                created_by: userId,
+                created_at: nowIso(),
+            };
+
+            stockTransferInvoices.push(invoiceRecord);
+            createdInvoices.push(hydrateStockTransferInvoice(invoiceRecord));
         }
 
         persist();
         return {
             lines_count: normalizedLines.length,
             products_count: demandByProduct.size,
-            destinations_count: destinationIds.size,
+            destinations_count: linesByDestination.size,
             total_units: totalUnits,
+            invoices: createdInvoices,
         };
+    }
+
+    function getPendingOutboundTransferQty(productId, fromWarehouseId, teamId = null) {
+        const pid = Number(productId);
+        const wid = Number(fromWarehouseId);
+        if (!pid || !wid) return 0;
+        let sum = 0;
+        for (const inv of stockTransferInvoices) {
+            if (teamId !== null && Number(inv.team_id) !== Number(teamId)) continue;
+            if (String(inv.status || '').toLowerCase() !== 'pending_approval') continue;
+            if (Number(inv.from_warehouse_id) !== wid) continue;
+            for (const it of inv.items || []) {
+                if (Number(it.product_id) === pid) {
+                    sum = Number((sum + Number(it.quantity || 0)).toFixed(4));
+                }
+            }
+        }
+        return sum;
+    }
+
+    function createPendingStockTransferBatch({
+        fromWarehouseId,
+        transfers,
+        reason = '',
+        voucherNo = '',
+        direction = 'warehouse_to_branch',
+        userId = 2,
+        teamId = null,
+    }) {
+        const fromW = getWarehouse(fromWarehouseId, teamId);
+        const resolvedTeamId = Number(teamId ?? fromW?.team_id ?? 0);
+        if (!resolvedTeamId || !fromW) {
+            throw new Error('Source warehouse not found in your workspace.');
+        }
+
+        const resolvedDirection = direction === 'branch_to_warehouse' ? 'branch_to_warehouse' : 'warehouse_to_branch';
+
+        const normalizedLines = (Array.isArray(transfers) ? transfers : [])
+            .map((line) => ({
+                productId: Number(line.product_id),
+                toWarehouseId: Number(line.to_warehouse_id),
+                quantity: Number(line.quantity),
+            }))
+            .filter((line) => line.productId > 0 && line.toWarehouseId > 0 && Number.isFinite(line.quantity) && line.quantity > 0);
+
+        if (normalizedLines.length === 0) {
+            throw new Error('Please add at least one valid product and destination quantity greater than 0.');
+        }
+
+        const demandByProduct = new Map();
+        const linesByDestination = new Map();
+
+        for (const line of normalizedLines) {
+            if (line.toWarehouseId === Number(fromWarehouseId)) {
+                throw new Error('Destination shop/warehouse cannot be the same as the source warehouse.');
+            }
+            const toW = getWarehouse(line.toWarehouseId, resolvedTeamId);
+            if (!toW) {
+                throw new Error('One of the selected destination shops/warehouses was not found.');
+            }
+            const prod = getProduct(line.productId, resolvedTeamId);
+            if (!prod) {
+                throw new Error('One of the selected products was not found in your catalog.');
+            }
+            demandByProduct.set(line.productId, Number(((demandByProduct.get(line.productId) || 0) + line.quantity).toFixed(4)));
+
+            if (!linesByDestination.has(line.toWarehouseId)) {
+                linesByDestination.set(line.toWarehouseId, new Map());
+            }
+            const destProductMap = linesByDestination.get(line.toWarehouseId);
+            destProductMap.set(
+                line.productId,
+                Number(((destProductMap.get(line.productId) || 0) + line.quantity).toFixed(4))
+            );
+        }
+
+        // Validate against live stock minus already-pending outbound transfers from the same source
+        for (const [productId, totalReq] of demandByProduct.entries()) {
+            const onHand = getProductStock(productId, Number(fromWarehouseId), resolvedTeamId);
+            const pendingReserved = getPendingOutboundTransferQty(productId, Number(fromWarehouseId), resolvedTeamId);
+            const effectiveAvailable = Math.max(0, Number((onHand - pendingReserved).toFixed(4)));
+            if (effectiveAvailable + 1e-9 < totalReq) {
+                const prod = getProduct(productId, resolvedTeamId);
+                const label = prod?.size_style ? `${prod.name} / ${prod.size_style}` : prod?.name || `Product #${productId}`;
+                const pendingNote = pendingReserved > 0 ? `, Pending Approval Reserved: ${pendingReserved}` : '';
+                throw new Error(
+                    `Insufficient available stock for "${label}" in ${fromW.name} (On Hand: ${onHand}${pendingNote}, Available: ${effectiveAvailable}, Requested: ${totalReq}).`
+                );
+            }
+        }
+
+        const cleanVoucher = resolvedDirection === 'branch_to_warehouse' ? '' : String(voucherNo || '').trim();
+        const cleanReason = String(reason || '').trim();
+
+        const createdInvoices = [];
+        let totalUnits = 0;
+
+        for (const [toWarehouseId, destProductMap] of linesByDestination.entries()) {
+            const invoiceId = genId();
+            const invoiceNo = nextTransferInvoiceNo(resolvedTeamId, resolvedDirection);
+            const invoiceItems = [];
+            let invTotalQty = 0;
+            let invTotalCost = 0;
+            let invTotalRetail = 0;
+
+            for (const [productId, qty] of destProductMap.entries()) {
+                const prod = getProduct(productId, resolvedTeamId);
+                const unitCost = Number(prod?.cost_price || 0);
+                const unitPrice = Number(prod?.selling_price ?? prod?.unit_price ?? prod?.mrp ?? 0);
+                const totalCost = Number((qty * unitCost).toFixed(2));
+                const totalRetail = Number((qty * unitPrice).toFixed(2));
+
+                invoiceItems.push({
+                    product_id: productId,
+                    name: prod?.name || `Product #${productId}`,
+                    size_style: prod?.size_style || '',
+                    sku: prod?.sku || '',
+                    barcode: prod?.barcode || '',
+                    unit: prod?.unit || 'PCS',
+                    quantity: qty,
+                    unit_cost: unitCost,
+                    unit_price: unitPrice,
+                    total_cost: totalCost,
+                    total_retail: totalRetail,
+                });
+
+                invTotalQty = Number((invTotalQty + qty).toFixed(4));
+                invTotalCost = Number((invTotalCost + totalCost).toFixed(2));
+                invTotalRetail = Number((invTotalRetail + totalRetail).toFixed(2));
+                totalUnits = Number((totalUnits + qty).toFixed(4));
+            }
+
+            const invoiceRecord = {
+                id: invoiceId,
+                team_id: resolvedTeamId,
+                invoice_no: invoiceNo,
+                direction: resolvedDirection,
+                from_warehouse_id: Number(fromWarehouseId),
+                to_warehouse_id: Number(toWarehouseId),
+                voucher_no: cleanVoucher || null,
+                notes: cleanReason || '',
+                items: invoiceItems,
+                total_items: invoiceItems.length,
+                total_quantity: invTotalQty,
+                total_cost_value: invTotalCost,
+                total_retail_value: invTotalRetail,
+                status: 'pending_approval',
+                created_by: userId,
+                created_at: nowIso(),
+                approved_by: null,
+                approved_at: null,
+                rejected_by: null,
+                rejected_at: null,
+                rejection_reason: '',
+            };
+
+            stockTransferInvoices.push(invoiceRecord);
+            createdInvoices.push(hydrateStockTransferInvoice(invoiceRecord));
+        }
+
+        persist();
+        return {
+            lines_count: normalizedLines.length,
+            products_count: demandByProduct.size,
+            destinations_count: linesByDestination.size,
+            total_units: totalUnits,
+            invoices: createdInvoices,
+        };
+    }
+
+    function approveStockTransferInvoice(invoiceIdOrNo, { userId = 2, teamId = null } = {}) {
+        const raw = String(invoiceIdOrNo || '').trim();
+        const numId = Number(raw);
+        const inv = stockTransferInvoices.find(
+            (x) =>
+                (teamId === null || Number(x.team_id) === Number(teamId)) &&
+                ((Number.isFinite(numId) && Number(x.id) === numId) ||
+                    String(x.invoice_no || '').toLowerCase() === raw.toLowerCase())
+        );
+
+        if (!inv) {
+            throw new Error('Stock transfer invoice not found.');
+        }
+        const currentStatus = String(inv.status || '').toLowerCase();
+        if (currentStatus !== 'pending_approval') {
+            throw new Error(
+                currentStatus === 'rejected'
+                    ? `Invoice ${inv.invoice_no} has already been rejected and cannot be approved.`
+                    : `Invoice ${inv.invoice_no} is already approved and posted to stock.`
+            );
+        }
+
+        const resolvedTeamId = Number(inv.team_id);
+        const fromW = getWarehouse(inv.from_warehouse_id, resolvedTeamId);
+        const toW = getWarehouse(inv.to_warehouse_id, resolvedTeamId);
+        if (!fromW || !toW) {
+            throw new Error('Source or destination warehouse no longer exists.');
+        }
+
+        const items = Array.isArray(inv.items) ? inv.items : [];
+        if (items.length === 0) {
+            throw new Error('This transfer invoice has no items to approve.');
+        }
+
+        // Atomic pre-validation of all items before mutating any stock
+        const demandByProduct = new Map();
+        for (const it of items) {
+            const pid = Number(it.product_id);
+            const qty = Number(it.quantity || 0);
+            if (pid > 0 && qty > 0) {
+                demandByProduct.set(pid, Number(((demandByProduct.get(pid) || 0) + qty).toFixed(4)));
+            }
+        }
+        for (const [productId, totalReq] of demandByProduct.entries()) {
+            const available = getProductStock(productId, Number(inv.from_warehouse_id), resolvedTeamId);
+            if (available + 1e-9 < totalReq) {
+                const prod = getProduct(productId, resolvedTeamId);
+                const label = prod?.size_style ? `${prod.name} / ${prod.size_style}` : prod?.name || `Product #${productId}`;
+                throw new Error(
+                    `Cannot approve ${inv.invoice_no}: insufficient stock for "${label}" in ${fromW.name} (Available: ${available}, Needed: ${totalReq}).`
+                );
+            }
+        }
+
+        const cleanVoucher = inv.direction === 'branch_to_warehouse' ? '' : String(inv.voucher_no || '').trim();
+        const cleanReason = String(inv.notes || '').trim();
+        const finalReason = cleanVoucher
+            ? cleanReason
+                ? `${cleanReason} [Ref: ${cleanVoucher}]`
+                : `Approved stock dispatch from ${cleanVoucher}`
+            : cleanReason ||
+              (inv.direction === 'branch_to_warehouse'
+                  ? 'Approved Branch to Main Warehouse Return Transfer'
+                  : 'Approved Stock Transfer Dispatch');
+
+        for (const [productId, qty] of demandByProduct.entries()) {
+            transferStock({
+                productId,
+                fromWarehouseId: Number(inv.from_warehouse_id),
+                toWarehouseId: Number(inv.to_warehouse_id),
+                quantity: qty,
+                reason: finalReason,
+                voucherNo: cleanVoucher,
+                transferInvoiceId: inv.id,
+                transferInvoiceNo: inv.invoice_no,
+                userId,
+                teamId: resolvedTeamId,
+                skipPersist: true,
+            });
+        }
+
+        inv.status = 'approved';
+        inv.approved_by = userId;
+        inv.approved_at = nowIso();
+        inv.rejected_by = null;
+        inv.rejected_at = null;
+        inv.rejection_reason = '';
+
+        persist();
+        return hydrateStockTransferInvoice(inv);
+    }
+
+    function rejectStockTransferInvoice(invoiceIdOrNo, { reason = '', userId = 2, teamId = null } = {}) {
+        const raw = String(invoiceIdOrNo || '').trim();
+        const numId = Number(raw);
+        const inv = stockTransferInvoices.find(
+            (x) =>
+                (teamId === null || Number(x.team_id) === Number(teamId)) &&
+                ((Number.isFinite(numId) && Number(x.id) === numId) ||
+                    String(x.invoice_no || '').toLowerCase() === raw.toLowerCase())
+        );
+
+        if (!inv) {
+            throw new Error('Stock transfer invoice not found.');
+        }
+        const currentStatus = String(inv.status || '').toLowerCase();
+        if (currentStatus !== 'pending_approval') {
+            throw new Error(
+                currentStatus === 'rejected'
+                    ? `Invoice ${inv.invoice_no} is already rejected.`
+                    : `Invoice ${inv.invoice_no} is already approved and cannot be rejected.`
+            );
+        }
+
+        inv.status = 'rejected';
+        inv.rejected_by = userId;
+        inv.rejected_at = nowIso();
+        inv.rejection_reason = String(reason || '').trim() || 'Rejected by approver';
+        inv.approved_by = null;
+        inv.approved_at = null;
+
+        persist();
+        return hydrateStockTransferInvoice(inv);
     }
 
     function deductWarehouseStock(productId, warehouseId, qty, reason, refType, refId, userId = 2, teamId = null) {
@@ -1746,6 +2185,7 @@ export function createStore() {
         products,
         stockLevels,
         stockMovements,
+        stockTransferInvoices,
         customers,
         suppliers,
         financialAccounts,
@@ -2098,6 +2538,7 @@ export function createStore() {
         products,
         stockLevels,
         stockMovements,
+        stockTransferInvoices,
         customers,
         suppliers,
         financialAccounts,
@@ -2136,11 +2577,16 @@ export function createStore() {
         hydrateSalesOrder,
         hydratePurchaseOrder,
         hydrateStockMovement,
+        hydrateStockTransferInvoice,
         paginate,
         getDashboardData,
         adjustStock,
         transferStock,
         transferStockBatch,
+        getPendingOutboundTransferQty,
+        createPendingStockTransferBatch,
+        approveStockTransferInvoice,
+        rejectStockTransferInvoice,
         deductWarehouseStock,
         addWarehouseStock,
         initializeChartOfAccountsForTeam,

@@ -4,7 +4,7 @@ import { getZiggyConfig } from './ziggyRoutes.js';
 import { PLAN_MODULES, createDefaultModuleMap, getPlanModulesMap } from './planModules.js';
 import { getUserTeamRoleKey, getRoleMeta, getRolePermissionsList } from './rolePermissions.js';
 
-const ASSET_VERSION = 'inomanage-node-1';
+const PROD_ASSET_VERSION = 'inomanage-node-1';
 
 function escapeAttr(str) {
     return String(str)
@@ -35,6 +35,8 @@ function getProdAssets(distDir) {
 }
 
 export function createInertiaHelpers(store, { isProd, distDir, vite }) {
+    const ASSET_VERSION = isProd ? PROD_ASSET_VERSION : `inomanage-dev-${Date.now()}`;
+
     function buildSharedProps(req) {
         const user = req.currentUser || null;
         const currentTeam = req.currentTeam || null;
@@ -77,6 +79,12 @@ export function createInertiaHelpers(store, { isProd, distDir, vite }) {
             ? store
                   .forTeam(store.purchaseOrders, currentTeam.id)
                   .filter((o) => String(o.status || '').toLowerCase() === 'pending_approval').length
+            : 0;
+
+        const pendingTransferApprovals = currentTeam
+            ? store
+                  .forTeam(store.stockTransferInvoices, currentTeam.id)
+                  .filter((inv) => String(inv.status || '').toLowerCase() === 'pending_approval').length
             : 0;
 
         return {
@@ -129,6 +137,7 @@ export function createInertiaHelpers(store, { isProd, distDir, vite }) {
             site: store.siteSettings,
             cloud_sync: store.getSyncMeta(),
             pending_purchase_approvals: pendingPurchaseApprovals,
+            pending_transfer_approvals: pendingTransferApprovals,
             subscription_notice: null,
             subscription_login_alert: false,
             ziggy: getZiggyConfig(req),
@@ -136,6 +145,17 @@ export function createInertiaHelpers(store, { isProd, distDir, vite }) {
     }
 
     async function renderInertia(req, res, component, props = {}) {
+        // Force a clean browser reload when an open tab holds stale pre-restart Vite chunks
+        if (
+            req.method === 'GET' &&
+            req.headers['x-inertia'] &&
+            req.headers['x-inertia-version'] &&
+            String(req.headers['x-inertia-version']) !== ASSET_VERSION
+        ) {
+            res.setHeader('X-Inertia-Location', req.originalUrl);
+            return res.status(409).send('');
+        }
+
         const shared = buildSharedProps(req);
         let mergedProps = { ...shared, ...props };
 
@@ -149,6 +169,7 @@ export function createInertiaHelpers(store, { isProd, distDir, vite }) {
                 errors: mergedProps.errors,
                 cloud_sync: mergedProps.cloud_sync,
                 pending_purchase_approvals: mergedProps.pending_purchase_approvals,
+                pending_transfer_approvals: mergedProps.pending_transfer_approvals,
                 ziggy: mergedProps.ziggy,
             };
             for (const k of keys) {
